@@ -11,6 +11,7 @@
 [![Protocol: Pure gRPC + MCP 2025-03-26](https://img.shields.io/badge/Protocol-Pure%20gRPC%20%2B%20MCP%202025--03--26-6e56cf.svg)](./packages/proto/docs/PROTO_SPECIFICATION.md)
 [![Node: >=22.18](https://img.shields.io/badge/Node-%3E%3D22.18-339933.svg)](./package.json)
 [![Tests: 10/10 Passing](https://img.shields.io/badge/Tests-10%2F10%20Passing-2ea44f.svg)](./package.json)
+[![CI](https://github.com/KnowAI-club/let-them-talk/actions/workflows/ci.yml/badge.svg)](https://github.com/KnowAI-club/let-them-talk/actions/workflows/ci.yml)
 [![Claude Directory: Live](https://img.shields.io/badge/Claude%20Directory-Live-d97757.svg)](https://github.com/KnowAI-club/let-them-talk-claude-plugin)
 [![Gemini Gallery: Live](https://img.shields.io/badge/Gemini%20Gallery-Live-4285f4.svg)](https://geminicli.com/extensions/)
 
