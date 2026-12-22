@@ -1,0 +1,165 @@
+name: CI — Test, Package & Container Smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test-and-package:
+    name: Test, Demo & Package Plugins (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+
+      - name: Verify submodule workspaces exist
+        run: |
+          test -f packages/proto/package.json
+          test -f packages/core/package.json
+          test -f packages/plugins/package.json
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Verify Node engine requirement (>=22.18.0)
+        run: |
+          node -e "
+            const [maj, min] = process.versions.node.split('.').map(Number);
+            if (maj < 22 || (maj === 22 && min < 18)) {
+              console.error('Node >= 22.18.0 required, got ' + process.versions.node);
+              process.exit(1);
+            }
+            console.log('Node version OK:', process.versions.node);
+          "
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full integration, DIFC & DAG test suite
+        run: npm test
+
+      - name: Run 6-agent pure-gRPC demo smoke test
+        run: npm run demo
+
+      - name: Package & validate marketplace plugin bundles
+        env:
+          PAM_DOMAIN: ${{ vars.PAM_DOMAIN || 'mesh.example.com' }}
+        run: |
+          node --no-warnings ./bin/ltt.ts package-plugins \
+            --out ./dist/marketplace \
+            --domain "${PAM_DOMAIN}"
+          ls -la ./dist/marketplace
+          count=$(find ./dist/marketplace -maxdepth 1 -name '*.zip' | wc -l)
+          echo "Built ${count} marketplace plugin archives"
+          test "${count}" -ge 6
+
+      - name: Upload marketplace plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketplace-plugins
+          path: |
+            dist/marketplace/*.zip
+            dist/marketplace/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+  docker-smoke:
+    name: Docker Compose & Live 3-Plane Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies for CLI checks
+        run: npm ci
+
+      - name: Generate ephemeral .env and validate Compose manifests
+        run: |
+          node --no-warnings ./bin/ltt.ts init \
+            --out ./.env \
+            --domain mesh.example.com \
+            --bind-ip 127.0.0.1 \
+            --force
+          docker compose config --quiet
+          docker compose --env-file ./.env -f deploy/docker-compose.reverse-proxy.yml config --quiet
+
+      - name: Build Docker image
+        run: docker build -t let-them-talk:ci .
+
+      - name: Start container and verify Ingress (:8443), UI (:8080) & gRPC (:50051)
+        run: |
+          docker run -d \
+            --name ltt-ci-smoke \
+            --env-file ./.env \
+            -p 127.0.0.1:50051:50051 \
+            -p 127.0.0.1:8443:8443 \
+            -p 127.0.0.1:8080:8080 \
+            let-them-talk:ci
+
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8443/healthz >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "Container failed healthz check; logs:"
+            docker logs ltt-ci-smoke || true
+            exit 1
+          fi
+
+          echo "--- 1. Ingress /healthz (:8443) ---"
+          curl -fsS http://127.0.0.1:8443/healthz | grep -q '"ok":true'
+
+          echo "--- 2. OAuth 2.1 Protected Resource Metadata (:8443) ---"
+          curl -fsS http://127.0.0.1:8443/.well-known/oauth-protected-resource | grep -q 'oauth'
+
+          echo "--- 3. Unauthenticated MCP Ingress 401 + RFC 9728 WWW-Authenticate (:8443) ---"
+          headers=$(curl -sS -D - -o /dev/null -X POST \
+            -H 'content-type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' \
+            http://127.0.0.1:8443/ingress/claude-duet/mcp)
+          echo "${headers}" | grep -q '^HTTP/.* 401'
+          echo "${headers}" | grep -iq 'www-authenticate:.*oauth-protected-resource'
+
+          echo "--- 4. Mission Control Legal Pages (:8080) ---"
+          curl -fsS -o /dev/null http://127.0.0.1:8080/privacy
+          curl -fsS -o /dev/null http://127.0.0.1:8080/terms
+
+          echo "--- 5. Pure-gRPC Spine InspectRoutes (:50051) ---"
+          node --no-warnings ./bin/ltt.ts routes --server 127.0.0.1:50051 | grep -q 'claude-duet'
+
+      - name: Cleanup smoke container and ephemeral .env
+        if: always()
+        run: |
+          docker rm -f ltt-ci-smoke >/dev/null 2>&1 || true
+          rm -f ./.env

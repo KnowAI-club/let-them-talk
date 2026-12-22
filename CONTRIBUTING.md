@@ -25,3 +25,7 @@ npm run demo
 2. **Zero Hard-Coding:** Never hard-code domains, IPs, routing algorithms, SLAs, or secrets. Wire new knobs through `MeshRuntimeSettings` or `.env.example`.
 3. **Side-by-Side Documentation:** Every new endpoint, RPC, or behavior must update its corresponding `.md` doc in the same commit.
 4. **Child-First Commits:** Commit and push changes in `packages/proto`, `packages/core`, or `packages/plugins` before updating submodule pointers in the parent repo.
+
+## CI/CD
+
+GitHub Actions workflows live in `.github/workflows/ci.yml` (test, demo, plugin packaging, and 3-plane Docker smoke) and `.github/workflows/cd.yml` (multi-arch GHCR publish, tagged GitHub Releases, and optional production deploy). See **[docs/CI-CD.md](./docs/CI-CD.md)** for repository variables and secrets.

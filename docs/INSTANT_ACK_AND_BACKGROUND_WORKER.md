@@ -81,13 +81,13 @@ All additions are strictly backward-compatible proto3 fields:
 # Using master ingress token (derives per-agent HMAC scoped tokens automatically)
 node --no-warnings ./bin/ltt.ts worker \
   --url https://your-mesh-domain.example.com \
-  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark \
+  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark,meta-muse,muse-spark \
   --env-file ~/.ssh/know-mesh-117/PRODUCTION_CREDENTIALS.env
 
 # Or with per-agent token files (<token-dir>/<plugin_id>.token)
 node --no-warnings ./bin/ltt.ts worker \
   --url https://your-mesh-domain.example.com \
-  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark \
+  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark,meta-muse,muse-spark \
   --token-dir /path/to/tokens \
   --claude-model sonnet \
   --timeout-ms 90000
