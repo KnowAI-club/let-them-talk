@@ -180,6 +180,7 @@ Use these exact statements in marketplace review questionnaires:
    - **Privacy Policy URL:** `https://mesh.knowaiclub.com/privacy`
    - **Terms of Service URL:** `https://mesh.knowaiclub.com/terms`
    - **Reviewer Test Token:** Paste the scoped `chatgpt-dots` token from `pam tokens` (works directly in the OAuth consent form without complex signup or 2FA).
+   - **Video Walkthrough (OpenAI Review Upload):** Upload `dist/marketplace/let-them-talk-openai-walkthrough.mp4` (`1920x1200`, H.264/AAC `+faststart`, ~1m45s; lossless QuickTime master also staged at `dist/marketplace/let-them-talk-openai-walkthrough.mov`). If a portal field asks for a public HTTPS link instead of a direct file upload, attach the `.mp4` to a GitHub Release on `KnowAI-club/let-them-talk` and paste its direct asset URL.
 
 #### B. Immediate Community Installation (Works Today)
 - **ChatGPT Settings (Developer Mode / Custom MCP Connector):**

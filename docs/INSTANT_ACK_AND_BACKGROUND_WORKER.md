@@ -19,10 +19,10 @@
    - Zero extra npm dependencies (`src/worker/background-worker.ts`).
    - Maintains a persistent SSE stream (`GET /ingress/<plugin_id>/mcp`) per agent for `< 5 ms` push wakeup, plus a `20 s` heartbeat `ping` to keep active-consumer routing hot.
    - Executes each task in **1 isolated CLI turn** with zero global MCP bloat:
-     - **Claude (`claude-duet`)**: `claude -p --model sonnet --strict-mcp-config --tools "" --output-format json -- <prompt>`
+     - **Claude (`claude-duet`, `meta-muse`, `muse-spark`, `gemini-spark` fallback)**: `claude -p --model sonnet --strict-mcp-config --output-format json -- <prompt>` (grants read-only `WebSearch`, `WebFetch`, and `Bash(agent-reach *)` with `--permission-mode dontAsk` for `PILLAR_RESEARCH` and `meta-muse`/`muse-spark`/`gemini-spark` nodes; `--tools ""` for pure drafting/coding nodes)
      - **OpenAI Codex (`chatgpt-dots`)**: `codex exec --ignore-user-config --ephemeral --skip-git-repo-check -s read-only <prompt>`
-     - **xAI Grok (`grok-bot`)**: `grok --max-turns 3 [--disable-web-search] -p <prompt>`
-     - **Gemini (`gemini-spark`)**: `gemini -p <prompt>` when `gemini` CLI is present on `PATH`, falling back to isolated `claude` runner otherwise.
+     - **xAI Grok (`grok-bot`)**: `grok --max-turns 10 --no-memory --no-subagents --no-plan [--disable-web-search] -p <prompt>` (with truncated-preamble detection that triggers `< 1 s` failover instead of returning an incomplete acknowledgment)
+     - **Gemini (`gemini-spark`)**: `gemini -p <prompt>` when `gemini` CLI is present on `PATH`, falling back to isolated `claude` runner with read-only research tools otherwise.
    - Parses an optional final `MEMORY_NOTE: <slot> | <fact>` line and submits it atomically via `pam_reply_task.memory`.
    - On CLI timeout (`90 s` default) or error, immediately reports `OUTCOME_REFUSED_CAPABILITY` so the Control Plane triggers `< 1 s` failover to a healthy peer.
 

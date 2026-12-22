@@ -124,11 +124,37 @@ function buildOneTurnPrompt(task: any): string {
     '',
     '## Output Format',
     '- Return ONLY the concise, directly usable markdown deliverable for your pillar (no preamble, no meta-commentary).',
+    '- NEVER output a plan or "I will search..." preamble alone — execute any needed search/fetch first and return ONLY the final complete markdown deliverable.',
+    ...(String(task.pillar || '').includes('RESEARCH')
+      ? [
+          '- When research tools are available, use WebSearch, WebFetch, or read-only `agent-reach` commands (e.g. `agent-reach instagram profile <user>`, `agent-reach instagram posts <user> --limit 12`, `agent-reach read <url>`) to verify live public data; clearly note any fields gated behind login.',
+        ]
+      : []),
     '- Keep the response crisp, high-signal, and grounded in the context above.',
     '- Optionally, if you establish a durable canonical fact for this namespace, end with ONE final line in the exact format:',
     '  MEMORY_NOTE: <attribute_slot> | <single-sentence canonical fact <= 280 chars>',
   );
   return sections.join('\n');
+}
+
+function isTruncatedPreambleOnly(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (trimmed.length >= 260) return false;
+  if (/\n\n|^\s*([-*#]|```|\|)/m.test(trimmed)) return false;
+  return /^(I'll|I will|Let me|I am going to|Sure,\s*I)\b/i.test(trimmed);
+}
+
+function stripLeadingPreamble(text: string): string {
+  const trimmed = text.trim();
+  const idx = trimmed.indexOf('\n\n');
+  if (idx <= 0 || idx > 220) return trimmed;
+  const firstPara = trimmed.slice(0, idx).trim();
+  const rest = trimmed.slice(idx + 2).trim();
+  if (rest.length >= 120 && /^(I'll|I will|Let me|I am going to|Sure,\s*I)\b/i.test(firstPara)) {
+    return rest;
+  }
+  return trimmed;
 }
 
 function extractMemoryNote(rawText: string, namespace: string, nodeId: string): {
@@ -352,7 +378,7 @@ export class BackgroundMeshWorker {
     const timeoutMs = this.opts.cliTimeoutMs;
 
     if (pluginId === 'grok-bot') {
-      const args = ['--max-turns', '3'];
+      const args = ['--max-turns', '10', '--no-memory', '--no-subagents', '--no-plan'];
       if (pillar !== 'PILLAR_RESEARCH') args.push('--disable-web-search');
       args.push('-p', prompt);
       const { stdout, stderr, code } = await runSubprocess('grok', args, timeoutMs);
@@ -387,14 +413,29 @@ export class BackgroundMeshWorker {
       return { text: stdout.trim(), runner: 'gemini' };
     }
 
-    // Default fast isolated runner: Claude CLI with zero extra MCP servers and zero local tools
+    // Default fast isolated runner: Claude CLI with zero extra MCP servers; grant read-only web/agent-reach tools for research/social nodes
+    const enableResearchTools =
+      pillar === 'PILLAR_RESEARCH' ||
+      pluginId === 'meta-muse' ||
+      pluginId === 'muse-spark' ||
+      pluginId === 'gemini-spark';
     const args = [
       '-p',
       '--model',
       this.opts.claudeModel,
       '--strict-mcp-config',
-      '--tools',
-      '',
+      ...(enableResearchTools
+        ? [
+            '--tools',
+            'WebSearch,WebFetch,Bash',
+            '--allowedTools',
+            'WebSearch',
+            'WebFetch',
+            'Bash(agent-reach *)',
+            '--permission-mode',
+            'dontAsk',
+          ]
+        : ['--tools', '']),
       '--output-format',
       'json',
       '--',
@@ -432,7 +473,11 @@ export class BackgroundMeshWorker {
     try {
       const res = await this.runIsolatedCli(pluginId, pillar, prompt);
       if (!res.text) throw new Error(`${res.runner} returned empty output`);
-      const { content, memory } = extractMemoryNote(res.text, task.namespace || 'global', nodeId);
+      if (isTruncatedPreambleOnly(res.text)) {
+        throw new Error(`${res.runner} returned truncated preamble without final deliverable`);
+      }
+      const cleanedText = stripLeadingPreamble(res.text);
+      const { content, memory } = extractMemoryNote(cleanedText, task.namespace || 'global', nodeId);
       const summary = `${nodeId} (${pluginId}) via ${res.runner} in ${Date.now() - started}ms`;
       await this.callTool(pluginId, 'pam_reply_task', {
         attempt_id: attemptId,
