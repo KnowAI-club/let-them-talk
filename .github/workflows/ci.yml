@@ -141,7 +141,7 @@ jobs:
           curl -fsS http://127.0.0.1:8443/healthz | grep -q '"ok":true'
 
           echo "--- 2. OAuth 2.1 Protected Resource Metadata (:8443) ---"
-          curl -fsS http://127.0.0.1:8443/.well-known/oauth-protected-resource | grep -q 'oauth'
+          curl -fsS http://127.0.0.1:8443/.well-known/oauth-protected-resource | grep -q '"authorization_servers"'
 
           echo "--- 3. Unauthenticated MCP Ingress 401 + RFC 9728 WWW-Authenticate (:8443) ---"
           headers=$(curl -sS -D - -o /dev/null -X POST \
