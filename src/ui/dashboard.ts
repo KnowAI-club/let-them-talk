@@ -574,9 +574,25 @@ export class MissionControlDashboard {
       });
       const tickets = [...this.core.security.tickets.values()].filter((t) => !t.resolved);
       const routing_protocol = this.core.settingsStore.get().routing.protocol;
+      const graphs = Array.from(this.core.graphs.values())
+        .slice(-10)
+        .reverse()
+        .map((st) => {
+          const nodeStates = this.core.buildNodeStates(st);
+          const completedNodes = nodeStates.filter((n) => n.state === 'COMPLETED' || n.state === 'FAILED').length;
+          return {
+            graph_id: st.graph.graph_id,
+            namespace: st.graph.namespace || 'global',
+            status: st.status,
+            started_at_ms: st.started_at_ms,
+            completed_nodes: completedNodes,
+            total_nodes: nodeStates.length,
+            node_states: nodeStates,
+          };
+        });
 
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ routes, memories, tickets, routing_protocol }));
+      res.end(JSON.stringify({ routes, memories, tickets, routing_protocol, graphs }));
       return;
     }
 
@@ -636,6 +652,7 @@ export class MissionControlDashboard {
             ok: true,
             graph_id: resp.graph_id || '',
             planned_nodes: resp.planned_nodes || [],
+            waves: resp.waves || [],
             unsatisfied_pillars: resp.unsatisfied_pillars || [],
             approval_ticket_id: resp.approval_ticket_id || '',
             approval_reason: resp.approval_reason || '',
@@ -1116,6 +1133,11 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
     </div>
 
     <div class="card wide">
+      <h2>Active &amp; Recent Background Graphs <span id="graphs-count" class="badge muted">0</span></h2>
+      <div id="graphs" class="log"></div>
+    </div>
+
+    <div class="card wide">
       <h2>6-Agent Connector Setup &amp; Copy-Paste Tokens <span id="conn-count" class="badge muted">Loading...</span></h2>
       <div id="connectors" class="conn-grid"></div>
     </div>
@@ -1176,6 +1198,7 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
       <div class="check-row">
         <label><input type="checkbox" id="cfg-offline" /> Allow Offline WAL Queueing (24/7 Cloud)</label>
         <label><input type="checkbox" id="cfg-dlp" /> Enable Automatic DLP Secret Redaction</label>
+        <label><input type="checkbox" id="cfg-fastwaves" /> Fast 2-Wave Parallel DAG (Instant-ACK)</label>
       </div>
 
       <div class="settings-grid" id="cfg-priorities"></div>
@@ -1298,7 +1321,8 @@ async function dispatchTask() {
   } else if (d.approval_ticket_id) {
     out.textContent = 'Paused for Ed25519 Approval: ticket=' + d.approval_ticket_id + ' (' + d.approval_reason + ')';
   } else {
-    out.textContent = 'Dispatched graph ' + d.graph_id + ' -> ' + (d.planned_nodes || []).join(', ');
+    const waveTxt = Array.isArray(d.waves) && d.waves.length > 0 ? ' | ' + d.waves.join(' -> ') : '';
+    out.textContent = 'Dispatched graph ' + d.graph_id + ' -> ' + (d.planned_nodes || []).join(', ') + waveTxt;
   }
   refresh();
 }
@@ -1331,6 +1355,26 @@ async function refresh() {
 
   if (s.routing_protocol) {
     document.getElementById('active-proto').textContent = s.routing_protocol;
+  }
+
+  const graphList = s.graphs || [];
+  const gCountEl = document.getElementById('graphs-count');
+  if (gCountEl) {
+    const runningCount = graphList.filter(g => g.status === 'RUNNING').length;
+    gCountEl.className = 'badge ' + (runningCount > 0 ? 'warn' : (graphList.length > 0 ? 'ok' : 'muted'));
+    gCountEl.textContent = runningCount > 0 ? runningCount + ' running / ' + graphList.length : String(graphList.length);
+  }
+  const graphsEl = document.getElementById('graphs');
+  if (graphsEl) {
+    graphsEl.innerHTML = graphList.map(g => {
+      const stCls = g.status === 'COMPLETED' ? 'ok' : (g.status === 'FAILED' ? 'warn' : '');
+      const chips = (g.node_states || []).map(n => {
+        const c = n.state === 'COMPLETED' ? 'ok' : (n.state === 'FAILED' ? 'warn' : (n.state === 'DISPATCHED' ? '' : 'muted'));
+        const ms = n.elapsed_ms ? ' ' + Math.round(n.elapsed_ms / 100) / 10 + 's' : '';
+        return '<span class="badge ' + c + '">' + esc(n.node_id) + '&rarr;' + esc(n.plugin_id || '?') + ' [' + esc(n.state) + ms + ']</span>';
+      }).join('');
+      return '<div class="row"><b>' + esc(g.graph_id) + '</b> <span class="badge ' + stCls + '">' + esc(g.status) + ' ' + esc(g.completed_nodes) + '/' + esc(g.total_nodes) + '</span> <span class="badge muted">' + esc(g.namespace) + '</span><div style="margin-top:6px">' + chips + '</div></div>';
+    }).join('') || 'No background task graphs yet.';
   }
 
   document.getElementById('routes').innerHTML = Object.entries(s.routes || {}).map(([p, list]) =>
@@ -1403,6 +1447,7 @@ async function loadSettings() {
   document.getElementById('cfg-maxnodes').value = s.dag.max_dag_nodes;
   document.getElementById('cfg-offline').checked = Boolean(s.routing.allow_offline_wal_queueing);
   document.getElementById('cfg-dlp').checked = Boolean(s.security.dlp_enabled);
+  document.getElementById('cfg-fastwaves').checked = s.dag.fast_parallel_waves !== false;
 
   document.getElementById('cfg-priorities').innerHTML = PILLARS_ORDER.map(p => {
     const list = (s.routing.preferred_plugins_by_pillar && s.routing.preferred_plugins_by_pillar[p]) || [];
@@ -1469,6 +1514,7 @@ async function saveSettings(useRaw) {
           },
           dag: {
             max_dag_nodes: Number(document.getElementById('cfg-maxnodes').value),
+            fast_parallel_waves: document.getElementById('cfg-fastwaves').checked,
           },
           memory: {
             simhash_hamming_threshold: Number(document.getElementById('cfg-simhash').value),

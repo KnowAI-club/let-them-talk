@@ -431,3 +431,147 @@ test('MCP Ingress: explicit target_plugin_id / target_tool_id routing, pam_get_t
     await server.stop();
   }
 });
+
+test('v1.2 Instant-ACK, 2-wave parallel DAG, live node_states, pre-hydrated drain & atomic memory reply', async () => {
+  const token = 'v12-test-token';
+  const server = new ControlPlaneServer({ sharedSecret: 'v12-grpc-secret', tcpAddress: '127.0.0.1:0' });
+  const { tcpPort } = await server.start();
+  const addr = `127.0.0.1:${tcpPort}`;
+
+  const claude = createOfficialPluginDriver('claude-duet', { serverAddress: addr, authToken: 'v12-grpc-secret', supportsLocalCas: false });
+  const grok = createOfficialPluginDriver('grok-bot', { serverAddress: addr, authToken: 'v12-grpc-secret', supportsLocalCas: false });
+  const chatgpt = createOfficialPluginDriver('chatgpt-dots', { serverAddress: addr, authToken: 'v12-grpc-secret', supportsLocalCas: false });
+  const gemini = createOfficialPluginDriver('gemini-spark', { serverAddress: addr, authToken: 'v12-grpc-secret', supportsLocalCas: false });
+  await Promise.all([claude.connect(), grok.connect(), chatgpt.connect(), gemini.connect()]);
+
+  const drivers = new Map([
+    ['claude-duet', claude],
+    ['grok-bot', grok],
+    ['chatgpt-dots', chatgpt],
+    ['gemini-spark', gemini],
+  ]);
+  const ingress = new CloudIngressServer({
+    host: '127.0.0.1',
+    port: 0,
+    bearerToken: token,
+    drivers,
+  });
+  const ingressPort = await ingress.start();
+
+  const mcpCall = async (pluginId: string, name: string, args: Record<string, any>) => {
+    const res = await fetch(`http://127.0.0.1:${ingressPort}/ingress/${pluginId}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    const body: any = await res.json();
+    assert.ok(!body.result?.isError, `MCP tool ${name} failed: ${body.result?.content?.[0]?.text}`);
+    return JSON.parse(body.result.content[0].text);
+  };
+
+  try {
+    // 1. Instant-ACK submission (wait_ms=0 default) with all 5 pillars -> 2 parallel waves
+    const sub = await mcpCall('chatgpt-dots', 'pam_submit_task', {
+      prompt: 'Recall prior context, research agent meshes, write TypeScript code, build rollout checklist, and draft launch post.',
+      pillars: ['MEMORY', 'RESEARCH', 'CODING', 'TASKS', 'CONTENT'],
+      namespace: 'v12-ns',
+    });
+    assert.equal(sub.accepted, true);
+    assert.equal(sub.mode, 'ASYNC_BACKGROUND');
+    assert.equal(sub.status, 'RUNNING');
+    assert.ok(typeof sub.ack_ms === 'number' && sub.ack_ms < 2000, `Expected fast ack_ms, got ${sub.ack_ms}`);
+    assert.equal(sub.waves.length, 2, `Expected 2 parallel waves, got: ${JSON.stringify(sub.waves)}`);
+    assert.ok(sub.waves[0].includes('n_memory') && sub.waves[0].includes('n_research'), `Wave 1 should run memory + research in parallel: ${sub.waves[0]}`);
+    assert.ok(
+      sub.waves[1].includes('n_coding') && sub.waves[1].includes('n_tasks') && sub.waves[1].includes('n_content'),
+      `Wave 2 should fan out coding + tasks + content in parallel: ${sub.waves[1]}`,
+    );
+
+    await wait(60);
+
+    // 2. Live node_states mid-flight: Wave 1 DISPATCHED, Wave 2 QUEUED
+    const mid = await mcpCall('chatgpt-dots', 'pam_get_task_graph', { graph_id: sub.graph_id, wait_ms: 0 });
+    assert.equal(mid.status, 'RUNNING');
+    assert.equal(mid.progress.total_nodes, 5);
+    assert.equal(mid.progress.completed_nodes, 0);
+    const byId = new Map<string, any>(mid.node_states.map((n: any) => [n.node_id, n]));
+    assert.equal(byId.get('n_memory')?.state, 'DISPATCHED');
+    assert.equal(byId.get('n_research')?.state, 'DISPATCHED');
+    assert.equal(byId.get('n_coding')?.state, 'QUEUED');
+    assert.equal(byId.get('n_tasks')?.state, 'QUEUED');
+    assert.equal(byId.get('n_content')?.state, 'QUEUED');
+
+    // 3. Complete Wave 1 with atomic inline memory write on pam_reply_task
+    const w1Claude = await mcpCall('claude-duet', 'pam_drain_inbox', {});
+    const memTask = w1Claude.pending_tasks.find((t: any) => t.node_id === 'n_memory');
+    assert.ok(memTask, 'Expected n_memory in claude-duet inbox');
+    const memReply = await mcpCall('claude-duet', 'pam_reply_task', {
+      attempt_id: memTask.attempt_id,
+      content: 'Verified memory baseline: pure-gRPC + SQLite WAL.',
+      memory: {
+        tier: 'CANONICAL',
+        namespace: 'v12-ns',
+        entity_id: 'project:v12-ns',
+        attribute_slot: 'arch.baseline',
+        value_text: 'Pure-gRPC + SQLite WAL + 2-wave parallel DAG',
+      },
+    });
+    assert.equal(memReply.ok, true);
+    assert.ok(memReply.memory?.record?.memory_id, 'Expected atomic memory record written on pam_reply_task');
+
+    const w1Grok = await mcpCall('grok-bot', 'pam_drain_inbox', {});
+    const resTask = w1Grok.pending_tasks.find((t: any) => t.node_id === 'n_research');
+    assert.ok(resTask, 'Expected n_research in grok-bot inbox');
+    await mcpCall('grok-bot', 'pam_reply_task', {
+      attempt_id: resTask.attempt_id,
+      content: 'Research evidence: 2-wave parallel execution halves critical path.',
+    });
+
+    await wait(80);
+
+    // 4. Wave 2 drains pre-hydrated upstream artifact text + shared namespace memories in 1 turn
+    const allWave2Tasks: Array<{ pluginId: string; task: any }> = [];
+    for (const pid of ['claude-duet', 'grok-bot', 'chatgpt-dots', 'gemini-spark']) {
+      const drained = await mcpCall(pid, 'pam_drain_inbox', {});
+      assert.equal(drained.hydrated, true);
+      for (const t of drained.pending_tasks || []) {
+        allWave2Tasks.push({ pluginId: pid, task: t });
+      }
+    }
+    assert.equal(allWave2Tasks.length, 3, `Expected all 3 Wave 2 nodes dispatched in parallel, got ${allWave2Tasks.length}`);
+    for (const { pluginId, task } of allWave2Tasks) {
+      assert.ok(
+        Array.isArray(task.hydrated_inputs) &&
+          task.hydrated_inputs.some((i: any) => String(i.text).includes('Verified memory baseline')) &&
+          task.hydrated_inputs.some((i: any) => String(i.text).includes('Research evidence')),
+        `Expected Wave 2 node ${task.node_id} to receive pre-hydrated Wave 1 artifact texts`,
+      );
+      assert.ok(
+        Array.isArray(task.namespace_memories) &&
+          task.namespace_memories.some((m: any) => String(m.value_text).includes('2-wave parallel DAG')),
+        `Expected Wave 2 node ${task.node_id} to receive pre-hydrated namespace_memories`,
+      );
+      await mcpCall(pluginId, 'pam_reply_task', {
+        attempt_id: task.attempt_id,
+        content: `Completed ${task.node_id} via ${pluginId}`,
+      });
+    }
+
+    await wait(60);
+
+    // 5. Graph is COMPLETED 5/5 with all node_states COMPLETED
+    const done = await mcpCall('chatgpt-dots', 'pam_get_task_graph', { graph_id: sub.graph_id, wait_ms: 0 });
+    assert.equal(done.status, 'COMPLETED');
+    assert.equal(done.completed, true);
+    assert.equal(done.progress.completed_nodes, 5);
+    assert.equal(done.progress.total_nodes, 5);
+    assert.equal(done.outputs.length, 5);
+    assert.ok(done.node_states.every((n: any) => n.state === 'COMPLETED'));
+
+    await Promise.all([claude.disconnect(), grok.disconnect(), chatgpt.disconnect(), gemini.disconnect()]);
+  } finally {
+    await ingress.stop();
+    await server.stop();
+  }
+});

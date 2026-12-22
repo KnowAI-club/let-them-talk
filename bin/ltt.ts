@@ -21,6 +21,7 @@ import {
 import type { OfficialPluginId, PamPluginDriver, WakeProvider } from '@let-them-talk/plugins';
 import { MissionControlDashboard } from '../src/ui/dashboard.ts';
 import { runSixAgentDemo } from '../src/demo/run-demo.ts';
+import { BackgroundMeshWorker } from '../src/worker/background-worker.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_BRAND = resolveDefaultBranding();
@@ -634,6 +635,55 @@ if (cmd === 'demo') {
     console.error('Watch stream ended:', err.message);
     process.exit(1);
   });
+} else if (cmd === 'worker') {
+  const baseUrl = getArg(
+    '--url',
+    process.env.PAM_PUBLIC_URL || (process.env.PAM_DOMAIN ? `https://${process.env.PAM_DOMAIN}` : 'http://127.0.0.1:8443'),
+  ).replace(/\/+$/, '');
+  const agentsRaw = getArg('--agents', process.env.PAM_WORKER_AGENTS || 'claude-duet,grok-bot,chatgpt-dots,gemini-spark');
+  const agents = agentsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const envFile = getArg('--env-file', '');
+  const fileEnv: Record<string, string> = {};
+  if (envFile && fs.existsSync(envFile)) {
+    for (const line of fs.readFileSync(envFile, 'utf8').split('\n')) {
+      const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+      if (m) fileEnv[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  }
+  const masterToken =
+    getArg('--token', '') ||
+    process.env.PAM_INGRESS_TOKEN ||
+    fileEnv.PAM_INGRESS_TOKEN ||
+    process.env.PAM_SHARED_SECRET ||
+    fileEnv.PAM_SHARED_SECRET ||
+    '';
+  const tokenDir = getArg('--token-dir', '');
+  const tokensByPlugin: Record<string, string> = {};
+  for (const id of agents) {
+    const fileTokPath = tokenDir ? path.join(tokenDir, `${id}.token`) : '';
+    if (fileTokPath && fs.existsSync(fileTokPath)) {
+      tokensByPlugin[id] = fs.readFileSync(fileTokPath, 'utf8').trim();
+    } else if (masterToken) {
+      tokensByPlugin[id] = deriveScopedToken(masterToken, id);
+    }
+  }
+  const worker = new BackgroundMeshWorker({
+    baseUrl,
+    tokensByPlugin,
+    agents,
+    cliTimeoutMs: Number(getArg('--timeout-ms', '90000')) || 90_000,
+    claudeModel: getArg('--claude-model', process.env.PAM_CLAUDE_MODEL || 'sonnet'),
+  });
+  await worker.start();
+  const shutdown = async () => {
+    await worker.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 } else if (cmd === 'mcp-bridge') {
   const remoteUrl = getArg('--url', process.env.PAM_MCP_URL || '').trim();
   if (remoteUrl) {
@@ -701,6 +751,7 @@ Commands:
   ${c} config reset [--server <addr>]     Reset runtime settings to defaults over gRPC
   ${c} routes [--server <addr>]           Inspect live Capability Router rankings over gRPC
   ${c} watch [--server <addr> --graph]    Stream live gRPC audit timeline events
+  ${c} worker [--url --agents --token]    Run 24/7 push-woken background worker daemon (1-turn isolated CLIs)
   ${c} mcp-bridge [--agent --server]      Optional local stdio MCP bridge
 `);
 }
