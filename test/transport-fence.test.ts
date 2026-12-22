@@ -68,3 +68,32 @@ test('Transport: TCP networked gRPC + remote chunked CAS + UDS + lease_epoch zom
     await server.stop();
   }
 });
+
+test('Transport: proactive StreamRotateDrain keeps plugin ONLINE across same-epoch stream rotation', async () => {
+  const server = new ControlPlaneServer({
+    dbPath: ':memory:',
+    tcpAddress: '127.0.0.1:0',
+  });
+  server.settingsStore.update({ transport: { stream_rotate_after_sec: 0.2 } }, 'test');
+  const bound = await server.start();
+
+  try {
+    const driver = createOfficialPluginDriver('claude-duet', {
+      serverAddress: `127.0.0.1:${bound.tcpPort}`,
+      supportsLocalCas: false,
+    });
+    const hs = await driver.connect();
+    assert.equal(hs.leaseEpoch, 1);
+
+    // Wait across multiple proactive rotate cycles + old-stream end teardown
+    await wait(650);
+
+    assert.equal(driver.connected, true, 'Driver must remain connected after proactive StreamRotateDrain');
+    assert.equal(server.activeStreams.has('claude-duet'), true, 'Server must keep active stream after rotation');
+    assert.equal(server.router.plugins.get('claude-duet')?.online, true, 'Router must keep plugin ONLINE after rotation');
+
+    await driver.disconnect();
+  } finally {
+    await server.stop();
+  }
+});

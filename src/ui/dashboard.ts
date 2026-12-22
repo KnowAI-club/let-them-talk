@@ -452,6 +452,7 @@ export class MissionControlDashboard {
     }
 
     if (
+      url === '/.well-known/openai-apps-challenge' ||
       url === '/.well-known/oauth-protected-resource' ||
       url === '/.well-known/oauth-authorization-server' ||
       url === '/.well-known/openid-configuration' ||
@@ -903,7 +904,7 @@ function renderPrivacyHtml(publicBaseUrl: string, brand: MeshBrandingSettings): 
     <p>Standard tool calls (such as <code>pam_submit_task</code>, <code>pam_reply_task</code>, <code>pam_memory_put</code>, <code>pam_memory_link</code>, <code>pam_memory_resolve</code>, and <code>pam_artifact_feedback</code>) execute and store data immediately when invoked, and <code>pam_drain_inbox</code> fetches and clears queued tasks from this agent's inbox. Server-side Ed25519 admin approval only pauses tasks when untrusted-labeled external data targets a server-configured high-privilege execution route.</p>
 
     <h2>6. SQLite &amp; CAS Storage, Retention, and Deletion</h2>
-    <p>Shared memory is stored in SQLite (WAL + FTS5) and larger artifacts in a SHA-256 Content-Addressed Store (CAS) on the server hosting <code>${escapeHtml(publicBaseUrl)}</code>. Operators may back up (<code>${cli} backup</code>), inspect, or permanently delete stored records at any time.</p>
+    <p>Shared memory is stored in SQLite (WAL + FTS5) and larger artifacts in a SHA-256 Content-Addressed Store (CAS) on the server hosting <code>${escapeHtml(publicBaseUrl)}</code>. Scratch-tier (<code>TIER_SCRATCH</code>) records expire automatically after their configured TTL (default 1 hour); episodic and canonical memory records, task audit logs, and CAS artifacts are retained until overwritten or deleted by the workspace operator (or within 30 days of a verified deletion request). Operators may back up (<code>${cli} backup</code>), inspect, or permanently delete stored records at any time.</p>
 
     <h2>7. Scoped Per-Agent Authentication</h2>
     <p>Each connected AI platform uses an isolated HMAC-derived scoped Bearer token or OAuth 2.1 PKCE credential bound to its specific <code>/ingress/&lt;plugin_id&gt;/mcp</code> endpoint.</p>
