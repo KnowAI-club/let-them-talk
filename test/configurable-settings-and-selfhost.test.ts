@@ -352,3 +352,48 @@ test('CLI pam init, pam package-plugins (--domain), and custom PAM_PLUGINS_CONFI
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Self-hosted /walkthrough/:slug HTML5 player and HTTP 206 byte-range MP4 streaming', async () => {
+  const dir = tmpDir('km-walkthrough-');
+  const slug = 'demo-review-20261222';
+  const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  fs.writeFileSync(path.join(dir, `${slug}.mp4`), payload);
+
+  const core = new ControlPlaneServer({ dbPath: ':memory:', casDir: path.join(dir, 'cas'), tcpAddress: '127.0.0.1:0' });
+  await core.start();
+  const ui = new MissionControlDashboard(core, {
+    host: '127.0.0.1',
+    port: 0,
+    adminToken: 'wt-admin',
+    walkthroughDir: dir,
+  });
+  const port = await ui.start();
+
+  try {
+    const htmlRes = await fetch(`http://127.0.0.1:${port}/walkthrough/${slug}`);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+    const html = await htmlRes.text();
+    assert.ok(html.includes(`<video `) && html.includes(`/walkthrough/${slug}.mp4`));
+
+    const fullRes = await fetch(`http://127.0.0.1:${port}/walkthrough/${slug}.mp4`);
+    assert.equal(fullRes.status, 200);
+    assert.equal(fullRes.headers.get('content-type'), 'video/mp4');
+    assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
+    assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), payload);
+
+    const rangeRes = await fetch(`http://127.0.0.1:${port}/walkthrough/${slug}.mp4`, {
+      headers: { range: 'bytes=0-15' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('content-range'), `bytes 0-15/${payload.length}`);
+    assert.equal(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8'), '0123456789abcdef');
+
+    const missingRes = await fetch(`http://127.0.0.1:${port}/walkthrough/does-not-exist-1234.mp4`);
+    assert.equal(missingRes.status, 404);
+  } finally {
+    await ui.stop();
+    await core.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

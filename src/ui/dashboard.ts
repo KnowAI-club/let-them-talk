@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import grpc from '@grpc/grpc-js';
 import type { ControlPlaneServer } from '@let-them-talk/core';
@@ -14,6 +16,7 @@ export interface MissionControlOptions {
   adminToken?: string;
   ingressToken?: string;
   publicBaseUrl?: string;
+  walkthroughDir?: string;
   onSettingsChanged?: (settings: any) => void;
 }
 
@@ -122,6 +125,7 @@ export class MissionControlDashboard {
   adminToken: string;
   ingressToken: string;
   publicBaseUrl: string;
+  walkthroughDir: string;
   cookieDigest: string;
   sseClients: Set<http.ServerResponse>;
   keepaliveTimer: NodeJS.Timeout | null;
@@ -136,6 +140,9 @@ export class MissionControlDashboard {
     this.ingressToken =
       opts.ingressToken || process.env.PAM_INGRESS_TOKEN || process.env.PAM_SHARED_SECRET || this.adminToken;
     this.publicBaseUrl = (opts.publicBaseUrl || '').trim().replace(/\/+$/, '');
+    this.walkthroughDir = path.resolve(
+      opts.walkthroughDir || process.env.PAM_WALKTHROUGH_DIR || path.join(process.env.PAM_DATA_DIR || './data', 'walkthrough'),
+    );
     this.cookieDigest = crypto.createHash('sha256').update(`pam_ui:${this.adminToken}`).digest('hex');
     this.sseClients = new Set();
     this.keepaliveTimer = null;
@@ -449,6 +456,77 @@ export class MissionControlDashboard {
         res.end(req.method === 'HEAD' ? undefined : renderPluginLandingHtml(origin, profile, brand));
         return;
       }
+    }
+
+    const walkthroughMatch = /^\/walkthrough\/([a-zA-Z0-9_-]{8,80})(\.mp4)?$/.exec(url);
+    if (walkthroughMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      const slug = walkthroughMatch[1];
+      const wantsMp4 = Boolean(walkthroughMatch[2]);
+      const mp4Path = path.join(this.walkthroughDir, `${slug}.mp4`);
+      if (!fs.existsSync(mp4Path)) {
+        res.writeHead(404, { 'content-type': 'application/json', 'x-robots-tag': 'noindex, nofollow' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'Walkthrough not found' }));
+        return;
+      }
+      if (wantsMp4) {
+        const stat = fs.statSync(mp4Path);
+        const total = stat.size;
+        const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (rangeMatch && total > 0) {
+          const start = rangeMatch[1] ? Number(rangeMatch[1]) : 0;
+          const end = rangeMatch[2] ? Math.min(Number(rangeMatch[2]), total - 1) : total - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+            res.writeHead(416, { 'content-range': `bytes */${total}`, 'x-robots-tag': 'noindex, nofollow' });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            'content-type': 'video/mp4',
+            'content-length': String(end - start + 1),
+            'content-range': `bytes ${start}-${end}/${total}`,
+            'accept-ranges': 'bytes',
+            'cache-control': 'public, max-age=86400',
+            'x-robots-tag': 'noindex, nofollow',
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const stream = fs.createReadStream(mp4Path, { start, end });
+          req.on('close', () => stream.destroy());
+          stream.on('error', () => {
+            if (!res.writableEnded) res.end();
+          });
+          stream.pipe(res);
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'video/mp4',
+          'content-length': String(total),
+          'accept-ranges': 'bytes',
+          'cache-control': 'public, max-age=86400',
+          'x-robots-tag': 'noindex, nofollow',
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(mp4Path);
+        req.on('close', () => stream.destroy());
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-robots-tag': 'noindex, nofollow',
+      });
+      res.end(req.method === 'HEAD' ? undefined : renderWalkthroughHtml(origin, slug, brand));
+      return;
     }
 
     if (
@@ -840,6 +918,42 @@ function getBrandLogoPng512(): Buffer {
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
   return cachedBrandPng512;
+}
+
+function renderWalkthroughHtml(publicBaseUrl: string, slug: string, brand: MeshBrandingSettings): string {
+  const app = escapeHtml(brand.app_name);
+  const mp4Url = `${publicBaseUrl}/walkthrough/${slug}.mp4`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="robots" content="noindex,nofollow" />
+<title>${app} — Reviewer Video Walkthrough</title>
+<style>
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #090e1a; color: #e2e8f0; margin: 0; padding: 28px 16px; line-height: 1.6; }
+  .wrap { max-width: 980px; margin: 0 auto; background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 24px; }
+  h1 { color: #38bdf8; margin: 0 0 6px; font-size: 22px; }
+  p { color: #94a3b8; font-size: 13px; margin: 0 0 16px; }
+  video { width: 100%; max-height: 75vh; border-radius: 10px; background: #000; border: 1px solid #1f2937; }
+  .links { margin-top: 14px; display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; }
+  a { color: #38bdf8; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>${app} — Reviewer Video Walkthrough</h1>
+    <p>Unlisted walkthrough demonstrating OAuth 2.1 connection, shared 3-tier memory, and cross-agent task execution.</p>
+    <video controls playsinline preload="metadata" src="${escapeHtml(mp4Url)}"></video>
+    <div class="links">
+      <a href="${escapeHtml(mp4Url)}" target="_blank" rel="noopener">Direct MP4 Stream</a>
+      <a href="${escapeHtml(publicBaseUrl)}/privacy" target="_blank" rel="noopener">Privacy Policy</a>
+      <a href="${escapeHtml(publicBaseUrl)}/terms" target="_blank" rel="noopener">Terms of Service</a>
+    </div>
+  </main>
+</body>
+</html>`;
 }
 
 function renderPluginLandingHtml(publicBaseUrl: string, profile: any, brand: MeshBrandingSettings): string {
