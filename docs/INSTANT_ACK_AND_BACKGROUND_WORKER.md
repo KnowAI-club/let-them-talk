@@ -21,7 +21,7 @@
    - Executes each task in **1 isolated CLI turn** with zero global MCP bloat:
      - **Claude (`claude-duet`, `meta-muse`, `muse-spark`, `gemini-spark` fallback)**: `claude -p --model sonnet --strict-mcp-config --output-format json -- <prompt>` (grants read-only `WebSearch`, `WebFetch`, and `Bash(agent-reach *)` with `--permission-mode dontAsk` for `PILLAR_RESEARCH` and `meta-muse`/`muse-spark`/`gemini-spark` nodes; `--tools ""` for pure drafting/coding nodes)
      - **OpenAI Codex (`chatgpt-dots`)**: `codex exec --ignore-user-config --ephemeral --skip-git-repo-check -s read-only <prompt>`
-     - **xAI Grok (`grok-bot`)**: `grok --max-turns 30 --permission-mode auto --no-memory --no-subagents --no-plan --deny 'mcp__let-them-talk__*' [--disable-web-search] -p <prompt>` (with truncated-preamble / mid-step status detection that triggers `< 1 s` failover instead of returning an incomplete acknowledgment)
+     - **xAI Grok (`grok-bot`)**: `grok --max-turns 10 --no-memory --no-subagents --no-plan [--disable-web-search] -p <prompt>` (with truncated-preamble detection that triggers `< 1 s` failover instead of returning an incomplete acknowledgment)
      - **Gemini (`gemini-spark`)**: `gemini -p <prompt>` when `gemini` CLI is present on `PATH`, falling back to isolated `claude` runner with read-only research tools otherwise.
    - Parses an optional final `MEMORY_NOTE: <slot> | <fact>` line and submits it atomically via `pam_reply_task.memory`.
    - On CLI timeout (`90 s` default) or error, immediately reports `OUTCOME_REFUSED_CAPABILITY` so the Control Plane triggers `< 1 s` failover to a healthy peer.
@@ -78,20 +78,19 @@ All additions are strictly backward-compatible proto3 fields:
 ## Running the Background Worker Daemon
 
 ```bash
-# Using master ingress token (derives per-agent HMAC scoped tokens automatically;
-# meta-muse & muse-spark are omitted by default so native Meta Muse / Muse Spark MCP clients drain their own inboxes)
+# Using master ingress token (derives per-agent HMAC scoped tokens automatically)
 node --no-warnings ./bin/ltt.ts worker \
   --url https://your-mesh-domain.example.com \
-  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark \
+  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark,meta-muse,muse-spark \
   --env-file ~/.ssh/know-mesh-117/PRODUCTION_CREDENTIALS.env
 
 # Or with per-agent token files (<token-dir>/<plugin_id>.token)
 node --no-warnings ./bin/ltt.ts worker \
   --url https://your-mesh-domain.example.com \
-  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark \
+  --agents claude-duet,grok-bot,chatgpt-dots,gemini-spark,meta-muse,muse-spark \
   --token-dir /path/to/tokens \
   --claude-model sonnet \
-  --timeout-ms 240000
+  --timeout-ms 90000
 ```
 
 ---
