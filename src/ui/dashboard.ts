@@ -538,6 +538,22 @@ export class MissionControlDashboard {
       return;
     }
 
+    if (url === '/logs' && req.method === 'GET') {
+      const parsed = new URL(req.url || '/logs', origin);
+      const graphId = (parsed.searchParams.get('graph_id') || '').trim();
+      const pluginId = (parsed.searchParams.get('plugin_id') || '').trim();
+      const category = (parsed.searchParams.get('category') || '').trim().toUpperCase();
+      const limit = Math.min(Math.max(1, Number(parsed.searchParams.get('limit')) || 100), 500);
+      let logs = this.core.auditHistory;
+      if (graphId) logs = logs.filter((e) => e.graph_id === graphId);
+      if (pluginId) logs = logs.filter((e) => e.plugin_id === pluginId);
+      if (category) logs = logs.filter((e) => String(e.category || '').toUpperCase() === category);
+      const sliced = logs.slice(-limit);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, count: sliced.length, logs: sliced }));
+      return;
+    }
+
     if (url === '/state') {
       const pillars = [
         CapabilityPillar.RESEARCH,
@@ -551,7 +567,7 @@ export class MissionControlDashboard {
         routes[p] = this.core.router.rankCandidates({ pillar: p, allowOffline: true });
       }
       const memories = this.core.memory.queryMemory({
-        namespace: 'global',
+        namespace: '*',
         tiers: [MemoryTier.CANONICAL, MemoryTier.EPISODIC],
         includeSuperseded: true,
         limit: 30,
@@ -1326,14 +1342,17 @@ async function refresh() {
   const mems = s.memories || [];
   const bySlot = {};
   for (const m of mems) {
-    if (!bySlot[m.slot_id]) bySlot[m.slot_id] = [];
-    bySlot[m.slot_id].push(m);
+    const slotKey = (m.canonical?.namespace || 'global') + '::' + m.slot_id;
+    if (!bySlot[slotKey]) bySlot[slotKey] = [];
+    bySlot[slotKey].push(m);
   }
 
   document.getElementById('memories').innerHTML = mems.map(m => {
+    const ns = m.canonical?.namespace || 'global';
+    const slotKey = ns + '::' + m.slot_id;
     let resolveHtml = '';
     if (m.status === 'CONFLICTED') {
-      const peers = (bySlot[m.slot_id] || []).filter(p => p.memory_id !== m.memory_id && p.status !== 'SUPERSEDED');
+      const peers = (bySlot[slotKey] || []).filter(p => p.memory_id !== m.memory_id && p.status !== 'SUPERSEDED');
       if (peers.length > 0) {
         const peer = peers[0];
         resolveHtml = '<div style="margin-top:6px">' +
@@ -1343,7 +1362,8 @@ async function refresh() {
       }
     }
     const badgeCls = m.status === 'CONFLICTED' ? 'warn' : (m.status === 'SUPERSEDED' ? 'muted' : 'ok');
-    return '<div class="row"><span class="badge">' + esc(m.tier) + '</span><span class="badge ' + badgeCls + '">' + esc(m.status) + '</span> <b>' + esc(m.slot_id) + '</b> = ' + esc(m.value_text) + resolveHtml + '</div>';
+    const nsBadge = ns !== 'global' ? '<span class="badge muted">' + esc(ns) + '</span> ' : '';
+    return '<div class="row"><span class="badge">' + esc(m.tier) + '</span><span class="badge ' + badgeCls + '">' + esc(m.status) + '</span> ' + nsBadge + '<b>' + esc(m.slot_id) + '</b> = ' + esc(m.value_text) + resolveHtml + '</div>';
   }).join('') || 'No memories yet.';
 
   document.getElementById('tickets').innerHTML = (s.tickets || []).map(t => {

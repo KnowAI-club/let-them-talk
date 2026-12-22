@@ -172,6 +172,7 @@ if (cmd === 'demo') {
     getBranding: () => core.settingsStore.get().branding,
     drivers,
     wakeProvider,
+    onConsumerActivity: (pluginId: string, tsMs: number) => core.router.markConsumerActive(pluginId, tsMs),
   };
   ingress = new CloudIngressServer(ingressOpts);
   const boundIngress = await ingress.start();
@@ -634,15 +635,53 @@ if (cmd === 'demo') {
     process.exit(1);
   });
 } else if (cmd === 'mcp-bridge') {
-  const pluginId = getArg('--agent', 'claude-duet') as OfficialPluginId;
-  const addr = getArg('--server', '127.0.0.1:50051');
-  const driver = createOfficialPluginDriver(pluginId, {
-    serverAddress: addr,
-    authToken: process.env.PAM_SHARED_SECRET || process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret',
-    supportsLocalCas: addr.startsWith('unix://'),
-  });
-  await driver.connect();
-  attachStdioMcpBridge(driver);
+  const remoteUrl = getArg('--url', process.env.PAM_MCP_URL || '').trim();
+  if (remoteUrl) {
+    const tokenFile = getArg('--token-file', process.env.PAM_MCP_TOKEN_FILE || '').trim();
+    let token = getArg('--token', process.env.PAM_MCP_TOKEN || '').trim();
+    if (!token && tokenFile && fs.existsSync(tokenFile)) {
+      token = fs.readFileSync(tokenFile, 'utf8').trim();
+    }
+    const readline = await import('node:readline');
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('line', async (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsedId: any = null;
+      try {
+        const obj = JSON.parse(trimmed);
+        parsedId = obj && typeof obj === 'object' && 'id' in obj ? obj.id : null;
+        const headers: Record<string, string> = {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        };
+        if (token) headers.authorization = `Bearer ${token}`;
+        const res = await fetch(remoteUrl, { method: 'POST', headers, body: trimmed });
+        if (res.status === 202 || res.status === 204) return;
+        const text = (await res.text()).trim();
+        if (text) process.stdout.write(text + '\n');
+      } catch (err: any) {
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsedId,
+            error: { code: -32603, message: err?.message ?? 'MCP bridge request failed' },
+          }) + '\n',
+        );
+      }
+    });
+  } else {
+    const pluginId = getArg('--agent', 'claude-duet') as OfficialPluginId;
+    const addr = getArg('--server', '127.0.0.1:50051');
+    const driver = createOfficialPluginDriver(pluginId, {
+      serverAddress: addr,
+      authToken: process.env.PAM_SHARED_SECRET || process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret',
+      supportsLocalCas: addr.startsWith('unix://'),
+      tls: hasFlag('--tls') || addr.endsWith(':443'),
+    });
+    await driver.connect();
+    attachStdioMcpBridge(driver);
+  }
 } else {
   const c = DEFAULT_BRAND.cli_name;
   console.log(`${DEFAULT_BRAND.app_name} CLI (${c} / pam)
