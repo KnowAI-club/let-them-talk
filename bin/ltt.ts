@@ -640,7 +640,7 @@ if (cmd === 'demo') {
     '--url',
     process.env.PAM_PUBLIC_URL || (process.env.PAM_DOMAIN ? `https://${process.env.PAM_DOMAIN}` : 'http://127.0.0.1:8443'),
   ).replace(/\/+$/, '');
-  const agentsRaw = getArg('--agents', process.env.PAM_WORKER_AGENTS || 'claude-duet,grok-bot,chatgpt-dots,gemini-spark,meta-muse,muse-spark');
+  const agentsRaw = getArg('--agents', process.env.PAM_WORKER_AGENTS || 'claude-duet,grok-bot,chatgpt-dots,gemini-spark');
   const agents = agentsRaw
     .split(',')
     .map((s) => s.trim())

@@ -140,9 +140,9 @@ function buildOneTurnPrompt(task: any): string {
 function isTruncatedPreambleOnly(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (trimmed.length >= 260) return false;
-  if (/\n\n|^\s*([-*#]|```|\|)/m.test(trimmed)) return false;
-  return /^(I'll|I will|Let me|I am going to|Sure,\s*I)\b/i.test(trimmed);
+  if (trimmed.length >= 360) return false;
+  if (/^\s*([-*#]|\d+\.|```|\|)/m.test(trimmed)) return false;
+  return /\b(I'll|I will|Let me|I'm going to|I am going to|Sure,\s*I)\b/i.test(trimmed);
 }
 
 function stripLeadingPreamble(text: string): string {
@@ -378,7 +378,17 @@ export class BackgroundMeshWorker {
     const timeoutMs = this.opts.cliTimeoutMs;
 
     if (pluginId === 'grok-bot') {
-      const args = ['--max-turns', '10', '--no-memory', '--no-subagents', '--no-plan'];
+      const args = [
+        '--max-turns',
+        '30',
+        '--permission-mode',
+        'auto',
+        '--no-memory',
+        '--no-subagents',
+        '--no-plan',
+        '--deny',
+        'mcp__let-them-talk__*',
+      ];
       if (pillar !== 'PILLAR_RESEARCH') args.push('--disable-web-search');
       args.push('-p', prompt);
       const { stdout, stderr, code } = await runSubprocess('grok', args, timeoutMs);
