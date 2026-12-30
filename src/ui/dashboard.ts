@@ -2476,8 +2476,8 @@ async function loadPlatformConnectors() {
       '</div>' +
       '<div style="margin:6px 0;line-height:1.7">' + agentBoxes + '</div>' +
       '<div class="conn-actions">' +
-        '<button class="primary" onclick="savePlatformConnector(\'' + id + '\')">Save</button>' +
-        '<button class="sec" onclick="testPlatformConnector(\'' + id + '\')">Test Health</button>' +
+        '<button class="primary" onclick="savePlatformConnector(\\'' + id + '\\')">Save</button>' +
+        '<button class="sec" onclick="testPlatformConnector(\\'' + id + '\\')">Test Health</button>' +
       '</div>' +
       '<div id="pc-msg-' + id + '" class="settings-msg" style="margin-top:6px"></div>' +
     '</div>';
@@ -2548,7 +2548,7 @@ async function addCustomMcpConnector() {
   const kwRaw = document.getElementById('pmcp-kw').value.trim();
   const msg = document.getElementById('pmcp-msg');
   if (!id || !cmdRaw) { msg.textContent = 'ID and command/URL required'; return; }
-  const parts = cmdRaw.split(/\s+/).filter(Boolean);
+  const parts = cmdRaw.split(/\\s+/).filter(Boolean);
   const config = driver === 'mcp-http'
     ? { url: cmdRaw }
     : { command: parts[0], args: parts.slice(1) };
@@ -2614,7 +2614,7 @@ viewPanels.forEach((panel, idx) => {
 
 // --- Safe DOM Markdown Renderer (zero untrusted innerHTML) ---
 function appendInlineSafe(parent, line) {
-  const tokenRe = /(\`[^\`]+\`|\*\*[^*]+\*\*|https?:\/\/[^\s<>)]+)/g;
+  const tokenRe = /(\`[^\`]+\`|\\*\\*[^*]+\\*\\*|https?:\\/\\/[^\\s<>)]+)/g;
   let last = 0;
   let m;
   while ((m = tokenRe.exec(line)) !== null) {
@@ -2643,7 +2643,7 @@ function appendInlineSafe(parent, line) {
 
 function renderSafeMarkdown(container, rawText) {
   const text = String(rawText || '');
-  const lines = text.split('\n');
+  const lines = text.split('\\n');
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -2656,35 +2656,35 @@ function renderSafeMarkdown(container, rawText) {
       }
       const pre = document.createElement('pre');
       const code = document.createElement('code');
-      code.textContent = codeLines.join('\n');
+      code.textContent = codeLines.join('\\n');
       pre.appendChild(code);
       container.appendChild(pre);
       i += 1;
       continue;
     }
-    if (/^#{1,4}\s+/.test(line)) {
+    if (/^#{1,4}\\s+/.test(line)) {
       const h = document.createElement(line.startsWith('###') ? 'h4' : 'h3');
-      appendInlineSafe(h, line.replace(/^#{1,4}\s+/, ''));
+      appendInlineSafe(h, line.replace(/^#{1,4}\\s+/, ''));
       container.appendChild(h);
       i += 1;
       continue;
     }
-    if (/^\s*[-*]\s+/.test(line)) {
+    if (/^\\s*[-*]\\s+/.test(line)) {
       const ul = document.createElement('ul');
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+      while (i < lines.length && /^\\s*[-*]\\s+/.test(lines[i])) {
         const li = document.createElement('li');
-        appendInlineSafe(li, lines[i].replace(/^\s*[-*]\s+/, ''));
+        appendInlineSafe(li, lines[i].replace(/^\\s*[-*]\\s+/, ''));
         ul.appendChild(li);
         i += 1;
       }
       container.appendChild(ul);
       continue;
     }
-    if (/^\s*\d+\.\s+/.test(line)) {
+    if (/^\\s*\\d+\\.\\s+/.test(line)) {
       const ol = document.createElement('ol');
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+      while (i < lines.length && /^\\s*\\d+\\.\\s+/.test(lines[i])) {
         const li = document.createElement('li');
-        appendInlineSafe(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        appendInlineSafe(li, lines[i].replace(/^\\s*\\d+\\.\\s+/, ''));
         ol.appendChild(li);
         i += 1;
       }

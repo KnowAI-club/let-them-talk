@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import vm from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
 import { ControlPlaneServer } from '@let-them-talk/core';
 import { CapabilityPillar, FeatureFlags } from '@let-them-talk/proto';
@@ -939,6 +940,12 @@ test('Mission Control built-in Chat UI: accessible tabs, multi-turn CAS history,
     assert.ok(html.includes('role="tablist"'));
     assert.ok(html.includes('id="tab-chat"'));
     assert.ok(html.includes('id="chat-form"'));
+    assert.ok(!html.includes("savePlatformConnector('')"));
+    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(scriptMatches.length >= 1, 'Expected inline <script> in Mission Control HTML');
+    for (const sm of scriptMatches) {
+      new vm.Script(sm[1]);
+    }
 
     // 2. Turn 1: auto-routing an Instagram Reel prompt -> routes CONTENT to meta-muse
     const t1Res = await fetch(`http://127.0.0.1:${uiPort}/chat/send`, {
