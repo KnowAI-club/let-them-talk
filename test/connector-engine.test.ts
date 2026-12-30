@@ -879,3 +879,196 @@ console.log('# Instagram Summary from Muse\\n- Connected official Instagram MCP 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Mission Control built-in Chat UI: accessible tabs, multi-turn CAS history, auto-routing & inline Ed25519 approval', async () => {
+  const dir = tmpDir('ltt-chat-ui-');
+  const core = new ControlPlaneServer({
+    dbPath: path.join(dir, 'control.db'),
+    casDir: path.join(dir, 'cas'),
+    sharedSecret: 'chat-ui-secret',
+    tcpAddress: '127.0.0.1:0',
+  });
+  await core.start();
+
+  const dMuse = createOfficialPluginDriver('meta-muse', {
+    serverAddress: `127.0.0.1:${core.boundTcpPort}`,
+    authToken: 'chat-ui-secret',
+  });
+  const dGrok = createOfficialPluginDriver('grok-bot', {
+    serverAddress: `127.0.0.1:${core.boundTcpPort}`,
+    authToken: 'chat-ui-secret',
+  });
+
+  const seenHistories: string[] = [];
+  dMuse.onTask(async (ctx) => {
+    for (const inp of ctx.dispatch.inputs || []) {
+      if (inp.role === 'chat_history' && inp.artifact) {
+        const buf = await ctx.getArtifact(inp.artifact);
+        seenHistories.push(buf.toString('utf8'));
+      }
+    }
+    const text = `**Meta Muse Reply:** Handled "${ctx.dispatch.instruction.slice(0, 80)}"`;
+    const output = await ctx.putArtifact(text, 'text/markdown', 'Meta Muse chat reply');
+    return { outcome: 'OUTCOME_SUCCEEDED', output, detail: 'ok' };
+  });
+  dGrok.onTask(async (ctx) => {
+    const output = await ctx.putArtifact('Grok research summary', 'text/markdown', 'Grok reply');
+    return { outcome: 'OUTCOME_SUCCEEDED', output, detail: 'ok' };
+  });
+
+  await Promise.all([dMuse.connect(), dGrok.connect()]);
+
+  const ui = new MissionControlDashboard(core, {
+    host: '127.0.0.1',
+    port: 0,
+    adminToken: 'admin-tok',
+    ingressToken: 'ing-tok',
+  });
+  const uiPort = await ui.start();
+  const authHeaders = { 'content-type': 'application/json', authorization: 'Bearer admin-tok' };
+
+  try {
+    // 1. Verify authenticated GET / serves accessible Chat + Operator Console tabs & security headers
+    const htmlRes = await fetch(`http://127.0.0.1:${uiPort}/`, {
+      headers: { authorization: 'Bearer admin-tok' },
+    });
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
+    const html = await htmlRes.text();
+    assert.ok(html.includes('role="tablist"'));
+    assert.ok(html.includes('id="tab-chat"'));
+    assert.ok(html.includes('id="chat-form"'));
+
+    // 2. Turn 1: auto-routing an Instagram Reel prompt -> routes CONTENT to meta-muse
+    const t1Res = await fetch(`http://127.0.0.1:${uiPort}/chat/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        message: 'Draft an Instagram Reel hook for our v1.2 launch',
+        target_agent: 'auto',
+        pillars: ['AUTO'],
+        namespace: 'global',
+      }),
+    });
+    assert.equal(t1Res.status, 200);
+    const t1Json: any = await t1Res.json();
+    assert.equal(t1Json.ok, true);
+    const threadId = t1Json.thread_id;
+    assert.ok(threadId.startsWith('thr_'));
+    assert.ok(t1Json.assistant_message.planned_nodes.some((n: string) => n.includes('meta-muse')));
+
+    // Poll until Turn 1 completes
+    let t1Final: any = null;
+    const deadline1 = Date.now() + 5_000;
+    while (Date.now() < deadline1) {
+      const thRes = await fetch(`http://127.0.0.1:${uiPort}/chat/threads?thread_id=${encodeURIComponent(threadId)}`, {
+        headers: authHeaders,
+      });
+      const thJson: any = await thRes.json();
+      const last = thJson.messages[thJson.messages.length - 1];
+      if (last?.status === 'COMPLETED') {
+        t1Final = last;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(t1Final, 'Expected Turn 1 chat message to reach COMPLETED');
+    assert.ok(t1Final.content.includes('**Meta Muse Reply:**'));
+
+    // 3. Turn 2 in same thread pinned to meta-muse -> receives Turn 1 via CAS chat_history slice
+    const t2Res = await fetch(`http://127.0.0.1:${uiPort}/chat/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        thread_id: threadId,
+        message: 'Shorten that hook to one punchy line',
+        target_agent: 'meta-muse',
+        pillars: ['AUTO'],
+        namespace: 'global',
+      }),
+    });
+    assert.equal(t2Res.status, 200);
+
+    const deadline2 = Date.now() + 5_000;
+    while (seenHistories.length === 0 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(seenHistories.length >= 1, 'Expected meta-muse to receive prior chat_history CAS slice');
+    assert.ok(seenHistories[0].includes('Draft an Instagram Reel hook for our v1.2 launch'));
+    assert.ok(seenHistories[0].includes('Meta Muse Reply'));
+
+    // 4. Inline DIFC Ed25519 approval inside Chat for read_write Instagram mutation
+    core.settingsStore.update(
+      {
+        connectors: {
+          instagram: {
+            enabled: true,
+            mode: 'read_write',
+            assigned_agents: ['meta-muse'],
+            difc: { mutations_require_ed25519: true },
+          },
+        },
+      },
+      'test',
+      true,
+    );
+
+    const t3Res = await fetch(`http://127.0.0.1:${uiPort}/chat/send`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        thread_id: threadId,
+        message: 'Publish this Reel to Instagram now',
+        target_agent: 'auto',
+        pillars: ['CONTENT'],
+        namespace: 'global',
+      }),
+    });
+    const t3Json: any = await t3Res.json();
+    assert.equal(t3Json.ok, true);
+    assert.equal(t3Json.assistant_message.status, 'AWAITING_APPROVAL');
+    const ticketId = t3Json.assistant_message.approval_ticket_id;
+    assert.ok(ticketId.length > 0);
+
+    // Approve via Mission Control endpoint -> graph resumes and chat message completes
+    const apprRes = await fetch(`http://127.0.0.1:${uiPort}/approve/${encodeURIComponent(ticketId)}/yes`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(apprRes.status, 200);
+
+    let t3Final: any = null;
+    const deadline3 = Date.now() + 5_000;
+    while (Date.now() < deadline3) {
+      const thRes = await fetch(`http://127.0.0.1:${uiPort}/chat/threads?thread_id=${encodeURIComponent(threadId)}`, {
+        headers: authHeaders,
+      });
+      const thJson: any = await thRes.json();
+      const last = thJson.messages[thJson.messages.length - 1];
+      if (last?.status === 'COMPLETED') {
+        t3Final = last;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(t3Final, 'Expected approved chat mutation to complete');
+    assert.ok(t3Final.content.includes('Meta Muse Reply'));
+
+    // 5. Delete thread cleanly
+    const delRes = await fetch(`http://127.0.0.1:${uiPort}/chat/threads?thread_id=${encodeURIComponent(threadId)}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+    const afterDel: any = await (
+      await fetch(`http://127.0.0.1:${uiPort}/chat/threads`, { headers: authHeaders })
+    ).json();
+    assert.equal(afterDel.threads.length, 0);
+  } finally {
+    await ui.stop();
+    await Promise.all([dMuse.disconnect(), dGrok.disconnect()]);
+    await core.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

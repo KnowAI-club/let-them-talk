@@ -16,6 +16,7 @@
   },
   "scripts": {
     "up": "node --no-warnings ./bin/ltt.ts up",
+    "chat": "node --no-warnings ./bin/ltt.ts up --with-worker",
     "demo": "node --no-warnings ./bin/ltt.ts demo",
     "routes": "node --no-warnings ./bin/ltt.ts routes",
     "watch": "node --no-warnings ./bin/ltt.ts watch",

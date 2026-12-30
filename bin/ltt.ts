@@ -190,6 +190,23 @@ if (cmd === 'demo') {
   });
   const boundUi = await ui.start();
 
+  const withWorker = hasFlag('--with-worker') || process.env.PAM_WITH_WORKER === '1';
+  let embeddedWorker: BackgroundMeshWorker | null = null;
+  if (withWorker) {
+    const tokensByPlugin: Record<string, string> = {};
+    for (const id of pluginIds) {
+      tokensByPlugin[id] = deriveScopedToken(ingressToken, id);
+    }
+    embeddedWorker = new BackgroundMeshWorker({
+      baseUrl: `http://127.0.0.1:${boundIngress}`,
+      tokensByPlugin,
+      agents: pluginIds,
+      cliTimeoutMs: Number(getArg('--timeout-ms', '90000')) || 90_000,
+      claudeModel: getArg('--claude-model', process.env.PAM_CLAUDE_MODEL || 'sonnet'),
+    });
+    await embeddedWorker.start();
+  }
+
   void maybeRefreshInstagramTokens(core).catch(() => {});
   const igRefreshTimer = setInterval(() => {
     void maybeRefreshInstagramTokens(core).catch(() => {});
@@ -203,10 +220,14 @@ if (cmd === 'demo') {
   console.log(`  - Plugin Mode         : ${outOfProcess ? 'out-of-process (PluginProcessSupervisor)' : 'in-process (6 UDS drivers)'}`);
   console.log(`  - 24/7 Cloud Ingress  : http://${ingressHost}:${boundIngress}/ingress/<plugin_id>/mcp`);
   console.log(`  - Mission Control UI  : http://${ingressHost}:${boundUi}/`);
+  if (withWorker) {
+    console.log(`  - Background Worker   : running in-process (--with-worker)`);
+  }
   console.log(`  - Public Base URL     : ${publicBaseUrl || '(auto-inferred per request Host/X-Forwarded-Host)'}`);
 
   const shutdown = async () => {
     clearInterval(igRefreshTimer);
+    if (embeddedWorker) await embeddedWorker.stop();
     await ui.stop();
     await ingress?.stop();
     if (supervisor) await supervisor.stopAll();
@@ -903,7 +924,7 @@ if (cmd === 'demo') {
 Commands:
   ${c} init [--domain --bind-ip]          Generate chmod-600 .env with 256-bit secrets for self-hosting
   ${c} doctor [--url --token --grpc]      Run 6-point self-hosting diagnostic (HTTPS, OAuth, MCP, SSE, gRPC :443)
-  ${c} up [--out-of-process]              Start 24/7 Control Server + Plugin Drivers + Cloud Ingress + Mission Control UI
+  ${c} up [--out-of-process] [--with-worker]  Start Control Server + Plugin Drivers + Ingress + Chat/Mission Control UI
   ${c} demo                               Run full 6-agent pure-gRPC demonstration (routing, TaskYield Q&A, 3-tier memory, DIFC)
   ${c} tokens [--domain <host>]           Print public MCP URL, OAuth Client ID, and scoped Bearer token for all agents
   ${c} package-plugins [--out --domain]   Stamp branding & domain, validate JSON manifests, and build marketplace .zip archives

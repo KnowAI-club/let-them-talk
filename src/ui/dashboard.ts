@@ -148,6 +148,7 @@ export class MissionControlDashboard {
     this.sseClients = new Set();
     this.keepaliveTimer = null;
     this.onSettingsChanged = opts.onSettingsChanged;
+    this.initChatSchema();
     this.server = http.createServer((req, res) => {
       void this.route(req, res);
     });
@@ -228,29 +229,32 @@ export class MissionControlDashboard {
     return false;
   }
 
-  private async submitCompoundPrompt(prompt: string, pillars: string[], namespace: string): Promise<any> {
-    const normalized = pillars.length > 0 ? pillars : ['RESEARCH'];
-    let mask = 0;
-    for (const raw of normalized) {
-      const p = String(raw).toUpperCase().replace(/^PILLAR_/, '');
-      if (p === 'RESEARCH') mask |= PillarMask.RESEARCH;
-      if (p === 'CONTENT') mask |= PillarMask.CONTENT;
-      if (p === 'MEMORY') mask |= PillarMask.MEMORY;
-      if (p === 'TASKS') mask |= PillarMask.TASKS;
-      if (p === 'CODING') mask |= PillarMask.CODING;
-    }
-    if (mask === 0) mask = PillarMask.RESEARCH;
+  private initChatSchema(): void {
+    this.core.db.exec(`
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        thread_title TEXT NOT NULL,
+        role TEXT NOT NULL,
+        target_agent TEXT NOT NULL,
+        pillars_csv TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        content TEXT NOT NULL,
+        status TEXT NOT NULL,
+        graph_id TEXT NOT NULL DEFAULT '',
+        planned_nodes_json TEXT NOT NULL DEFAULT '[]',
+        waves_json TEXT NOT NULL DEFAULT '[]',
+        approval_ticket_id TEXT NOT NULL DEFAULT '',
+        approval_reason TEXT NOT NULL DEFAULT '',
+        outputs_json TEXT NOT NULL DEFAULT '[]',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_thread_ts ON chat_messages(thread_id, created_at_ms ASC);
+    `);
+  }
 
-    const request = {
-      caller_plugin_id: 'mission-control-ui',
-      caller_turn_id: `ui_${crypto.randomBytes(5).toString('hex')}`,
-      compound: {
-        pillars_mask: mask,
-        prompt,
-        namespace: namespace || 'global',
-      },
-    };
-
+  private async submitGraphRequest(request: Record<string, any>): Promise<any> {
     const targetAddr = this.core.boundUdsPath
       ? `unix://${this.core.boundUdsPath}`
       : this.core.boundTcpPort
@@ -276,10 +280,296 @@ export class MissionControlDashboard {
     });
   }
 
+  private async submitCompoundPrompt(
+    prompt: string,
+    pillars: string[],
+    namespace: string,
+    inputs: any[] = [],
+  ): Promise<any> {
+    const normalized = pillars.length > 0 ? pillars : ['RESEARCH'];
+    let mask = 0;
+    for (const raw of normalized) {
+      const p = String(raw).toUpperCase().replace(/^PILLAR_/, '');
+      if (p === 'RESEARCH') mask |= PillarMask.RESEARCH;
+      if (p === 'CONTENT') mask |= PillarMask.CONTENT;
+      if (p === 'MEMORY') mask |= PillarMask.MEMORY;
+      if (p === 'TASKS') mask |= PillarMask.TASKS;
+      if (p === 'CODING') mask |= PillarMask.CODING;
+    }
+    if (mask === 0) mask = PillarMask.RESEARCH;
+
+    return this.submitGraphRequest({
+      caller_plugin_id: 'mission-control-ui',
+      caller_turn_id: `ui_${crypto.randomBytes(5).toString('hex')}`,
+      compound: {
+        pillars_mask: mask,
+        prompt,
+        namespace: namespace || 'global',
+        ...(inputs.length > 0 ? { inputs } : {}),
+      },
+    });
+  }
+
+  private inferChatPillars(prompt: string): string[] {
+    const text = String(prompt || '');
+    const lower = text.toLowerCase();
+    const out: string[] = [];
+    const add = (p: string) => {
+      if (!out.includes(p)) out.push(p);
+    };
+
+    if (/\b(memory|remember|recall|fact|decision|stored)\b/i.test(text)) add('MEMORY');
+    if (/\b(research|trend|search|find|analyze|compare|latest|news|audit|stats|insights)\b/i.test(text)) {
+      add('RESEARCH');
+    }
+    if (/\b(code|typescript|javascript|python|bug|fix|implement|refactor|function|pr|git)\b/i.test(text)) {
+      add('CODING');
+    }
+    if (/\b(schedule|calendar|sheet|doc|todo|checklist|timeline|milestone)\b/i.test(text)) add('TASKS');
+    if (/\b(instagram|reel|reels|carousel|story|caption|hook|thread|post|draft|copy|social|whatsapp|ig\s+@)\b/i.test(text)) {
+      add('CONTENT');
+    }
+
+    const connectors = this.core.settingsStore.get().connectors || {};
+    for (const conn of Object.values<any>(connectors)) {
+      if (!conn || !conn.enabled || !Array.isArray(conn.assigned_agents) || conn.assigned_agents.length === 0) continue;
+      const keywords: string[] = Array.isArray(conn.trigger_keywords) ? conn.trigger_keywords : [];
+      if (!keywords.some((kw) => kw && lower.includes(String(kw).toLowerCase()))) continue;
+      const grants = (Array.isArray(conn.grant_pillars) ? conn.grant_pillars : ['RESEARCH']).map((p: string) =>
+        String(p).toUpperCase().replace(/^PILLAR_/, ''),
+      );
+      if (!grants.some((g) => out.includes(g))) {
+        const wantsResearch = /\b(analyze|stats|insights|find|check|audit|search|list)\b/i.test(text);
+        if (wantsResearch && grants.includes('RESEARCH')) add('RESEARCH');
+        else if (grants.includes('CONTENT')) add('CONTENT');
+        else if (grants[0]) add(grants[0]);
+      }
+    }
+
+    return out.length > 0 ? out : ['RESEARCH'];
+  }
+
+  private async submitExplicitAgentGraph(
+    prompt: string,
+    targetAgent: string,
+    requestedPillars: string[],
+    namespace: string,
+    inputs: any[] = [],
+  ): Promise<any> {
+    const catalog = loadPluginCatalog();
+    const connectors = this.core.settingsStore.get().connectors || {};
+    const profile = catalog[targetAgent];
+    const supported = new Set<string>();
+    for (const p of profile?.pillars || []) {
+      supported.add(String(p.pillar).toUpperCase().replace(/^PILLAR_/, ''));
+    }
+    for (const conn of Object.values<any>(connectors)) {
+      if (!conn || !conn.enabled) continue;
+      const agents: string[] = Array.isArray(conn.assigned_agents) ? conn.assigned_agents : [];
+      if (!agents.includes('*') && !agents.includes(targetAgent)) continue;
+      for (const gp of conn.grant_pillars || ['RESEARCH']) {
+        supported.add(String(gp).toUpperCase().replace(/^PILLAR_/, ''));
+      }
+    }
+
+    const explicitList = requestedPillars
+      .map((p) => String(p).toUpperCase().replace(/^PILLAR_/, ''))
+      .filter((p) => p && p !== 'AUTO');
+
+    let chosen: string[];
+    if (explicitList.length > 0) {
+      chosen = explicitList;
+    } else {
+      const inferred = this.inferChatPillars(prompt).filter((p) => supported.has(p));
+      if (inferred.length > 0) {
+        chosen = inferred;
+      } else {
+        const primary = Array.from(supported)[0] || 'RESEARCH';
+        chosen = [primary];
+      }
+    }
+
+    // Evaluate DIFC connector mutation gate strictly on current user prompt
+    const promptLower = String(prompt || '').toLowerCase();
+    const isMutationPrompt =
+      /\b(publish|post\s+(?:this|a|the|to)|reply\s+to|comment\s+on|upload|schedule\s+(?:reel|post)|delete\s+(?:post|comment)|send\s+dm)\b/i.test(
+        prompt || '',
+      );
+    let targetToolId = 'mesh.read_only';
+    for (const conn of Object.values<any>(connectors)) {
+      if (!conn || !conn.enabled) continue;
+      const agents: string[] = Array.isArray(conn.assigned_agents) ? conn.assigned_agents : [];
+      if (!agents.includes('*') && !agents.includes(targetAgent)) continue;
+      const keywords: string[] = Array.isArray(conn.trigger_keywords) ? conn.trigger_keywords : [];
+      if (!keywords.some((kw) => kw && promptLower.includes(String(kw).toLowerCase()))) continue;
+      if (conn.mode === 'read_write' && conn.difc?.mutations_require_ed25519 !== false && isMutationPrompt) {
+        targetToolId = `connector.${conn.connector_id}.mutate`;
+        break;
+      }
+    }
+
+    const specs: Record<string, { id: string; pillar: string; directive: string }> = {
+      MEMORY: { id: 'n_memory', pillar: CapabilityPillar.MEMORY, directive: 'Recall verified facts & past decisions' },
+      RESEARCH: { id: 'n_research', pillar: CapabilityPillar.RESEARCH, directive: 'Gather live trends, evidence & references' },
+      CODING: { id: 'n_coding', pillar: CapabilityPillar.CODING, directive: 'Architect & implement verified code artifacts' },
+      TASKS: { id: 'n_tasks', pillar: CapabilityPillar.TASKS, directive: 'Plan operational tasks & workspace actions' },
+      CONTENT: { id: 'n_content', pillar: CapabilityPillar.CONTENT, directive: 'Draft social/creator content & Instagram actions' },
+    };
+
+    const nodes = chosen
+      .filter((k) => Boolean(specs[k]))
+      .map((k) => {
+        const s = specs[k];
+        return {
+          node_id: s.id,
+          pillar: s.pillar,
+          explicit_plugin_id: targetAgent,
+          instruction: `[${s.pillar}] ${s.directive} — User message: ${prompt}`,
+          target_tool_id: targetToolId,
+          static_inputs: inputs,
+          fallbacks: [],
+        };
+      });
+
+    const has = (id: string) => nodes.some((n) => n.node_id === id);
+    const edges: Array<{ from_node: string; to_node: string; role: string }> = [];
+    for (const target of ['n_coding', 'n_tasks', 'n_content'].filter(has)) {
+      if (has('n_memory')) edges.push({ from_node: 'n_memory', to_node: target, role: 'prior_memory' });
+      if (has('n_research')) edges.push({ from_node: 'n_research', to_node: target, role: 'research_evidence' });
+    }
+
+    return this.submitGraphRequest({
+      caller_plugin_id: 'mission-control-ui',
+      caller_turn_id: `ui_${crypto.randomBytes(5).toString('hex')}`,
+      graph: {
+        graph_id: `grp_${crypto.randomBytes(6).toString('hex')}`,
+        namespace: namespace || 'global',
+        nodes,
+        edges,
+      },
+    });
+  }
+
+  private hydrateChatMessageRow(row: any): any {
+    const parseJson = (raw: string, fallback: any) => {
+      try {
+        return JSON.parse(raw || '');
+      } catch {
+        return fallback;
+      }
+    };
+
+    const plannedNodes = parseJson(row.planned_nodes_json, []);
+    const waves = parseJson(row.waves_json, []);
+    let outputs = parseJson(row.outputs_json, []);
+    let status = String(row.status || 'COMPLETED');
+    let content = String(row.content || '');
+    let approvalTicketId = String(row.approval_ticket_id || '');
+    let nodeStates: any[] = [];
+
+    if (row.role === 'assistant' && row.graph_id && (status === 'RUNNING' || status === 'AWAITING_APPROVAL')) {
+      const st = this.core.graphs.get(row.graph_id);
+      if (st) {
+        nodeStates = this.core.buildNodeStates(st);
+        const hydrated: Array<{ node_id: string; pillar: string; plugin_id: string; outcome: string; text: string }> = [];
+        for (const node of st.graph.nodes) {
+          const out = st.nodeOutputs.get(node.node_id);
+          if (!out) continue;
+          let text = '';
+          if (out.artifact?.sha256_hex) {
+            try {
+              text = this.core.cas.get(out.artifact.sha256_hex).toString('utf8');
+            } catch {
+              text = '';
+            }
+          }
+          if (!text && out.artifact?.inline_small) {
+            text = Buffer.isBuffer(out.artifact.inline_small)
+              ? out.artifact.inline_small.toString('utf8')
+              : String(out.artifact.inline_small);
+          }
+          if (!text) {
+            text = String(out.artifact?.synopsis || out.detail || '').trim();
+          }
+          hydrated.push({
+            node_id: node.node_id,
+            pillar: String(node.pillar),
+            plugin_id: out.plugin_id || st.nodeToPlugin.get(node.node_id) || node.explicit_plugin_id || '',
+            outcome: String(out.outcome),
+            text,
+          });
+        }
+        outputs = hydrated;
+
+        if (st.status === 'COMPLETED' || st.status === 'FAILED') {
+          status = st.status;
+          approvalTicketId = '';
+          if (hydrated.length === 1) {
+            content = hydrated[0].text || (st.status === 'FAILED' ? 'Task failed without output.' : '(empty output)');
+          } else if (hydrated.length > 1) {
+            const wave2 = hydrated.filter((o) => o.node_id !== 'n_memory' && o.node_id !== 'n_research');
+            const primary = wave2.length > 0 ? wave2 : hydrated;
+            content = primary
+              .map((o) => (primary.length > 1 ? `### ${o.plugin_id} (${o.pillar.replace(/^PILLAR_/, '')})\n\n${o.text}` : o.text))
+              .join('\n\n---\n\n');
+          } else {
+            content = st.status === 'FAILED' ? 'Task graph failed to produce an output.' : '(completed)';
+          }
+          const now = Date.now();
+          this.core.db
+            .prepare(
+              `UPDATE chat_messages
+               SET status = ?, content = ?, outputs_json = ?, approval_ticket_id = '', updated_at_ms = ?
+               WHERE message_id = ?`,
+            )
+            .run(status, content, JSON.stringify(outputs), now, row.message_id);
+        }
+      }
+    }
+
+    return {
+      message_id: row.message_id,
+      thread_id: row.thread_id,
+      thread_title: row.thread_title,
+      role: row.role,
+      target_agent: row.target_agent,
+      pillars: String(row.pillars_csv || '').split(',').filter(Boolean),
+      namespace: row.namespace,
+      content,
+      status,
+      graph_id: row.graph_id,
+      planned_nodes: plannedNodes,
+      waves,
+      approval_ticket_id: approvalTicketId,
+      approval_reason: row.approval_reason || '',
+      outputs,
+      node_states: nodeStates,
+      created_at_ms: Number(row.created_at_ms),
+      updated_at_ms: Number(row.updated_at_ms),
+    };
+  }
+
   private resolveApproval(ticketId: string, approved: boolean): { ok: boolean; ticketId: string; approved: boolean } {
     const note = approved ? 'Approved via Mission Control UI' : 'Rejected via Mission Control UI';
+    const syncChatAfterApproval = () => {
+      const now = Date.now();
+      if (approved) {
+        this.core.db
+          .prepare(
+            `UPDATE chat_messages SET status = 'RUNNING', approval_ticket_id = '', updated_at_ms = ? WHERE approval_ticket_id = ?`,
+          )
+          .run(now, ticketId);
+      } else {
+        this.core.db
+          .prepare(
+            `UPDATE chat_messages SET status = 'REJECTED', content = 'Action rejected by operator (Ed25519 step-up denied).', approval_ticket_id = '', updated_at_ms = ? WHERE approval_ticket_id = ?`,
+          )
+          .run(now, ticketId);
+      }
+    };
     if (typeof (this.core as any).resumeApprovalFromAdmin === 'function') {
       (this.core as any).resumeApprovalFromAdmin(ticketId, approved, note);
+      syncChatAfterApproval();
       return { ok: true, ticketId, approved };
     }
 
@@ -870,6 +1160,186 @@ export class MissionControlDashboard {
       return;
     }
 
+    if (url === '/chat/threads' && req.method === 'GET') {
+      const parsed = new URL(req.url || '/chat/threads', origin);
+      const reqThreadId = (parsed.searchParams.get('thread_id') || '').trim();
+      const threads = this.core.db
+        .prepare(
+          `SELECT thread_id,
+                  MAX(thread_title) AS title,
+                  MAX(target_agent) AS last_agent,
+                  MAX(namespace) AS namespace,
+                  COUNT(*) AS message_count,
+                  MAX(updated_at_ms) AS updated_at_ms
+           FROM chat_messages
+           GROUP BY thread_id
+           ORDER BY updated_at_ms DESC
+           LIMIT 40`,
+        )
+        .all() as any[];
+
+      const activeThreadId = reqThreadId || (threads[0]?.thread_id ? String(threads[0].thread_id) : '');
+      const rawMessages = activeThreadId
+        ? (this.core.db
+            .prepare(`SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY created_at_ms ASC LIMIT 100`)
+            .all(activeThreadId) as any[])
+        : [];
+      const messages = rawMessages.map((r) => this.hydrateChatMessageRow(r));
+      const now = Date.now();
+      const workerActive = Array.from(this.core.router.plugins.values()).some(
+        (p) => (p.last_consumer_activity_ms ?? 0) > now - 60_000,
+      );
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          threads,
+          active_thread_id: activeThreadId,
+          messages,
+          worker_active: workerActive,
+        }),
+      );
+      return;
+    }
+
+    if (url === '/chat/threads' && req.method === 'DELETE') {
+      const parsed = new URL(req.url || '/chat/threads', origin);
+      const threadId = (parsed.searchParams.get('thread_id') || '').trim();
+      if (!threadId) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Query parameter ?thread_id=<id> is required' }));
+        return;
+      }
+      this.core.db.prepare('DELETE FROM chat_messages WHERE thread_id = ?').run(threadId);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, deleted: threadId }));
+      return;
+    }
+
+    if (url === '/chat/send' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const message = typeof body?.message === 'string' ? body.message.trim() : '';
+        if (!message) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'message is required' }));
+          return;
+        }
+        const reqThreadId = typeof body?.thread_id === 'string' ? body.thread_id.trim() : '';
+        const threadId =
+          reqThreadId && reqThreadId !== 'new' ? reqThreadId : `thr_${crypto.randomBytes(5).toString('hex')}`;
+        const existingTitleRow = this.core.db
+          .prepare('SELECT thread_title FROM chat_messages WHERE thread_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+          .get(threadId) as { thread_title: string } | undefined;
+        const threadTitle =
+          existingTitleRow?.thread_title || message.replace(/\s+/g, ' ').slice(0, 52) || 'New Conversation';
+
+        const targetAgent =
+          typeof body?.target_agent === 'string' && body.target_agent.trim() ? body.target_agent.trim() : 'auto';
+        const namespace =
+          typeof body?.namespace === 'string' && body.namespace.trim() ? body.namespace.trim() : 'global';
+        const rawPillars = Array.isArray(body?.pillars) ? body.pillars.map(String) : ['AUTO'];
+        const effectivePillars =
+          rawPillars.length > 0 && !rawPillars.includes('AUTO') ? rawPillars : this.inferChatPillars(message);
+
+        // Gather up to last 6 turns in this thread as a CAS ContextSlice (keeps current prompt clean)
+        const priorRows = this.core.db
+          .prepare(
+            `SELECT role, target_agent, content FROM chat_messages
+             WHERE thread_id = ? AND (role = 'user' OR status = 'COMPLETED')
+             ORDER BY created_at_ms DESC LIMIT 6`,
+          )
+          .all(threadId) as Array<{ role: string; target_agent: string; content: string }>;
+        const historyInputs: any[] = [];
+        if (priorRows.length > 0) {
+          const transcript = priorRows
+            .reverse()
+            .map((r) => `${r.role === 'user' ? 'User' : `Assistant (${r.target_agent})`}: ${String(r.content || '').slice(0, 900)}`)
+            .join('\n\n')
+            .slice(0, 4_000);
+          const histRef = this.core.cas.put({
+            data: Buffer.from(transcript, 'utf8'),
+            mimeType: 'text/markdown',
+            synopsis: 'Prior conversation turns in this chat thread',
+          });
+          historyInputs.push({ artifact: histRef, role: 'chat_history', selector: '' });
+        }
+
+        const now = Date.now();
+        const userMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
+        this.core.db
+          .prepare(
+            `INSERT INTO chat_messages(
+              message_id, thread_id, thread_title, role, target_agent, pillars_csv, namespace,
+              content, status, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, 'COMPLETED', ?, ?)`,
+          )
+          .run(userMsgId, threadId, threadTitle, targetAgent, effectivePillars.join(','), namespace, message, now, now);
+
+        const resp =
+          targetAgent === 'auto'
+            ? await this.submitCompoundPrompt(message, effectivePillars, namespace, historyInputs)
+            : await this.submitExplicitAgentGraph(message, targetAgent, rawPillars, namespace, historyInputs);
+
+        const approvalTicketId = String(resp?.approval_ticket_id || '');
+        const approvalReason = String(resp?.approval_reason || '');
+        const unsatisfied = Array.isArray(resp?.unsatisfied_pillars) ? resp.unsatisfied_pillars : [];
+        let status = 'RUNNING';
+        let initialContent = '';
+        if (approvalTicketId) {
+          status = 'AWAITING_APPROVAL';
+          initialContent = approvalReason || 'Paused for Ed25519 step-up approval.';
+        } else if (unsatisfied.length > 0) {
+          status = 'FAILED';
+          initialContent = `No eligible online agent available for: ${unsatisfied.join(', ')}.`;
+        }
+
+        const assistantMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
+        const ts2 = Date.now() + 1;
+        this.core.db
+          .prepare(
+            `INSERT INTO chat_messages(
+              message_id, thread_id, thread_title, role, target_agent, pillars_csv, namespace,
+              content, status, graph_id, planned_nodes_json, waves_json,
+              approval_ticket_id, approval_reason, outputs_json, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+          )
+          .run(
+            assistantMsgId,
+            threadId,
+            threadTitle,
+            targetAgent,
+            effectivePillars.join(','),
+            namespace,
+            initialContent,
+            status,
+            String(resp?.graph_id || ''),
+            JSON.stringify(resp?.planned_nodes || []),
+            JSON.stringify(resp?.waves || []),
+            approvalTicketId,
+            approvalReason,
+            ts2,
+            ts2,
+          );
+
+        const userRow = this.core.db.prepare('SELECT * FROM chat_messages WHERE message_id = ?').get(userMsgId);
+        const asstRow = this.core.db.prepare('SELECT * FROM chat_messages WHERE message_id = ?').get(assistantMsgId);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            thread_id: threadId,
+            user_message: this.hydrateChatMessageRow(userRow),
+            assistant_message: this.hydrateChatMessageRow(asstRow),
+          }),
+        );
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Chat dispatch failed' }));
+      }
+      return;
+    }
+
     if (url === '/dispatch' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
@@ -937,7 +1407,13 @@ export class MissionControlDashboard {
       return;
     }
 
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+    });
     res.end(renderDashboardHtml(brand));
   }
 }
@@ -1368,13 +1844,59 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
   .conn-url { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; word-break: break-all; margin: 6px 0; }
   .conn-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .taint { margin-top: 4px; font-size: 11px; color: #fdba74; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  .view-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; overflow-x: auto; }
+  .view-tab { position: relative; background: transparent; color: var(--muted); border-radius: 6px 6px 0 0; padding: 10px 16px; font-size: 13px; flex: none; }
+  .view-tab:hover { color: #f8fafc; }
+  .view-tab[aria-selected="true"] { color: var(--accent); }
+  .view-tab[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 0; border-block-end: 3px solid var(--accent); }
+  .chat-shell { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; min-height: calc(100vh - 170px); }
+  @media (max-width: 760px) { .chat-shell { grid-template-columns: 1fr; } }
+  .chat-sidebar { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100vh - 170px); }
+  .chat-threads { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .thread-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; border-radius: 8px; background: #0b1220; border: 1px solid var(--border); cursor: pointer; text-align: left; color: #e2e8f0; width: 100%; }
+  .thread-item.active { border-color: var(--accent); background: #0f1d35; }
+  .thread-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .thread-del { background: transparent; color: var(--muted); padding: 2px 6px; font-size: 12px; flex: none; }
+  .thread-del:hover { color: var(--err); }
+  .chat-main { background: var(--card); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; max-height: calc(100vh - 170px); min-height: 520px; overflow: hidden; }
+  .chat-toolbar { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--border); background: #0b1220; }
+  .chat-toolbar .field { min-width: 150px; flex: 1; }
+  .chat-log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .chat-empty { margin: auto; max-width: 560px; text-align: center; color: var(--muted); padding: 20px; }
+  .chat-empty h3 { color: #f8fafc; margin: 0 0 8px; font-size: 17px; }
+  .starter-list { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; }
+  .starter-btn { background: #0b1220; color: #cbd5e1; border: 1px solid #334155; padding: 8px 12px; border-radius: 10px; font-size: 12px; text-align: left; }
+  .starter-btn:hover { border-color: var(--accent); color: #f8fafc; }
+  .msg { max-width: 88%; display: flex; flex-direction: column; gap: 6px; }
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; width: min(88%, 780px); }
+  .msg-bubble { padding: 12px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.55; border: 1px solid var(--border); }
+  .msg.user .msg-bubble { background: #0c2b44; border-color: #1d4e78; color: #f0f9ff; white-space: pre-wrap; }
+  .msg.assistant .msg-bubble { background: #0b1220; color: #e2e8f0; }
+  .msg-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+  .msg-body p { margin: 0 0 8px; }
+  .msg-body p:last-child { margin-bottom: 0; }
+  .msg-body h3, .msg-body h4 { margin: 10px 0 6px; color: #f8fafc; font-size: 14px; }
+  .msg-body ul, .msg-body ol { margin: 6px 0 8px 18px; padding: 0; }
+  .msg-body li { margin-bottom: 4px; }
+  .msg-body pre { background: #050912; border: 1px solid #1f2937; border-radius: 8px; padding: 10px; overflow-x: auto; font-size: 12px; margin: 8px 0; }
+  .msg-body code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; background: #1e293b; padding: 1px 5px; border-radius: 4px; }
+  .msg-body pre code { background: transparent; padding: 0; }
+  .msg-body a { color: var(--accent); text-decoration: underline; }
+  .msg-approval { margin-top: 10px; padding: 10px; border-radius: 8px; background: #2a1808; border: 1px solid #92400e; }
+  .msg-approval p { margin: 0 0 8px; font-size: 12px; color: #fde68a; }
+  .msg-upstream { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
+  .msg-upstream summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+  .chat-composer { display: flex; gap: 10px; align-items: flex-end; padding: 12px 16px; border-top: 1px solid var(--border); background: #0b1220; }
+  #chat-input { field-sizing: content; width: 100%; height: auto; min-block-size: 2.5lh; max-block-size: 9lh; resize: none; }
 </style>
 </head>
 <body>
   <div class="top">
     <div>
       <h1 id="brand-title">${app} — 24/7 Pure-gRPC Personal Agent Mission Control</h1>
-      <div id="brand-sub" class="sub">${tag} &bull; Live DAG Launcher • Scoped MCP Connectors • 5 Routing Protocols • 3-Tier Shared Memory • Ed25519 Approvals</div>
+      <div id="brand-sub" class="sub">${tag} &bull; Agent Chat • Live DAG Launcher • Scoped MCP Connectors • 5 Routing Protocols • 3-Tier Shared Memory • Ed25519 Approvals</div>
     </div>
     <div class="top-actions">
       <a href="/privacy" target="_blank">Privacy</a>
@@ -1384,6 +1906,62 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
     </div>
   </div>
 
+  <div class="view-tabs" role="tablist" aria-label="Mission Control Views">
+    <button type="button" class="view-tab" role="tab" id="tab-chat" aria-selected="true">Agent Chat</button>
+    <button type="button" class="view-tab" role="tab" id="tab-ops" aria-selected="false">Operator Console</button>
+  </div>
+
+  <section role="tabpanel" id="panel-chat" aria-labelledby="tab-chat">
+    <div class="chat-shell">
+      <aside class="chat-sidebar">
+        <button type="button" class="primary" id="new-chat-btn" style="width:100%">+ New Chat</button>
+        <div id="chat-threads" class="chat-threads"></div>
+      </aside>
+      <div class="chat-main">
+        <div class="chat-toolbar">
+          <div class="field">
+            <label for="chat-agent">Talk To</label>
+            <select id="chat-agent">
+              <option value="auto">Auto (Smart Specialist Router)</option>
+              <option value="meta-muse">Meta Muse (Instagram &amp; Content)</option>
+              <option value="muse-spark">Muse Spark (Visual CoT &amp; Creative Code)</option>
+              <option value="grok-bot">Grok Bot (Live X &amp; Web Research)</option>
+              <option value="claude-duet">Claude Duet (Coding &amp; Memory)</option>
+              <option value="chatgpt-dots">ChatGPT Dots (Research &amp; Synthesis)</option>
+              <option value="gemini-spark">Gemini Spark (Tasks &amp; Workspace)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="chat-pillar">Task Pillars</label>
+            <select id="chat-pillar">
+              <option value="AUTO">Auto-Detect Pillar</option>
+              <option value="CONTENT">CONTENT (Instagram / Social)</option>
+              <option value="RESEARCH">RESEARCH (Search / Analysis)</option>
+              <option value="RESEARCH,CONTENT">RESEARCH &rarr; CONTENT (Grok &rarr; Muse)</option>
+              <option value="CODING">CODING (Architecture / Code)</option>
+              <option value="TASKS">TASKS (Schedule / Ops)</option>
+              <option value="MEMORY">MEMORY (Recall Shared Facts)</option>
+            </select>
+          </div>
+          <div class="field" style="max-width:170px">
+            <label for="chat-ns">Namespace</label>
+            <input id="chat-ns" type="text" value="global" placeholder="global" />
+          </div>
+          <div style="padding-bottom:6px">
+            <span id="chat-worker-badge" class="badge muted">Checking workers...</span>
+          </div>
+        </div>
+        <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
+        <form id="chat-form" class="chat-composer">
+          <label for="chat-input" class="sr-only">Message the agent mesh</label>
+          <textarea id="chat-input" rows="2" placeholder="Message Meta Muse, Grok, Claude, or let the Smart Router allocate... (Enter to send, Shift+Enter for new line)"></textarea>
+          <button type="submit" class="primary" id="chat-send-btn">Send</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="panel-ops" aria-labelledby="tab-ops" hidden="until-found">
   <div class="grid">
     <div class="card wide">
       <h2>Live Task Graph Launcher <span class="badge">CompoundPrompt &rarr; DAG</span></h2>
@@ -1543,6 +2121,7 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
       <div id="events" class="log"></div>
     </div>
   </div>
+  </section>
 
 <script>
 function esc(s) {
@@ -1650,6 +2229,9 @@ es.onmessage = (e) => {
   div.innerHTML = '<span class="badge muted">' + esc(ts) + '</span><span class="badge">' + esc(d.category) + '</span><b>' + esc(d.plugin_id) + '</b>: ' + esc(d.summary);
   evEl.prepend(div);
   while (evEl.children.length > 80) evEl.removeChild(evEl.lastChild);
+  if (d.category === 'DAG' || d.category === 'APPROVAL') {
+    if (typeof loadChatState === 'function') loadChatState(activeChatThreadId, true);
+  }
 };
 
 async function refresh() {
@@ -2000,6 +2582,408 @@ async function addCustomMcpConnector() {
   }
 }
 
+// --- Tabbed View Switcher (Accessible ARIA Tabs + Find-in-Page Sync) ---
+const viewTabs = [document.getElementById('tab-chat'), document.getElementById('tab-ops')];
+const viewPanels = [document.getElementById('panel-chat'), document.getElementById('panel-ops')];
+
+function selectViewTab(idx, moveFocus) {
+  viewTabs.forEach((tab, i) => {
+    const active = i === idx;
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    tab.tabIndex = active ? 0 : -1;
+    const panel = viewPanels[i];
+    if (active) {
+      panel.removeAttribute('hidden');
+    } else {
+      panel.setAttribute('hidden', 'until-found');
+    }
+  });
+  if (moveFocus && viewTabs[idx]) viewTabs[idx].focus();
+}
+
+viewTabs.forEach((tab, idx) => {
+  tab.addEventListener('click', () => selectViewTab(idx, false));
+  tab.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight') { e.preventDefault(); selectViewTab((idx + 1) % viewTabs.length, true); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); selectViewTab((idx - 1 + viewTabs.length) % viewTabs.length, true); }
+  });
+});
+viewPanels.forEach((panel, idx) => {
+  panel.addEventListener('beforematch', () => selectViewTab(idx, false));
+});
+
+// --- Safe DOM Markdown Renderer (zero untrusted innerHTML) ---
+function appendInlineSafe(parent, line) {
+  const tokenRe = /(\`[^\`]+\`|\*\*[^*]+\*\*|https?:\/\/[^\s<>)]+)/g;
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(line)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('\`') && tok.endsWith('\`')) {
+      const code = document.createElement('code');
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (tok.startsWith('http://') || tok.startsWith('https://')) {
+      const a = document.createElement('a');
+      a.href = tok;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = tok;
+      parent.appendChild(a);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)));
+}
+
+function renderSafeMarkdown(container, rawText) {
+  const text = String(rawText || '');
+  const lines = text.split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith('\`\`\`')) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('\`\`\`')) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.appendChild(code);
+      container.appendChild(pre);
+      i += 1;
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(line)) {
+      const h = document.createElement(line.startsWith('###') ? 'h4' : 'h3');
+      appendInlineSafe(h, line.replace(/^#{1,4}\s+/, ''));
+      container.appendChild(h);
+      i += 1;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement('ul');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement('li');
+        appendInlineSafe(li, lines[i].replace(/^\s*[-*]\s+/, ''));
+        ul.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement('ol');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement('li');
+        appendInlineSafe(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const p = document.createElement('p');
+    appendInlineSafe(p, line);
+    container.appendChild(p);
+    i += 1;
+  }
+}
+
+// --- Conversational Agent Mesh Chat State & Actions ---
+let activeChatThreadId = '';
+let chatThreadsCache = [];
+let chatMessagesCache = [];
+let chatPollTimer = null;
+let lastCompositionEndAt = null;
+
+function renderChatThreads() {
+  const el = document.getElementById('chat-threads');
+  el.textContent = '';
+  if (!chatThreadsCache.length) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'font-size:12px;color:#94a3b8;padding:8px';
+    empty.textContent = 'No conversations yet. Start chatting on the right.';
+    el.appendChild(empty);
+    return;
+  }
+  for (const t of chatThreadsCache) {
+    const row = document.createElement('div');
+    row.className = 'thread-item' + (t.thread_id === activeChatThreadId ? ' active' : '');
+    const titleBtn = document.createElement('div');
+    titleBtn.className = 'thread-title';
+    titleBtn.textContent = t.title || t.thread_id;
+    titleBtn.title = t.title || t.thread_id;
+    row.addEventListener('click', () => {
+      activeChatThreadId = t.thread_id;
+      loadChatState(activeChatThreadId, false);
+    });
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'thread-del';
+    delBtn.setAttribute('aria-label', 'Delete conversation');
+    delBtn.textContent = '×';
+    delBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      await fetch('/chat/threads?thread_id=' + encodeURIComponent(t.thread_id), { method: 'DELETE' });
+      if (activeChatThreadId === t.thread_id) activeChatThreadId = '';
+      await loadChatState(activeChatThreadId, false);
+    });
+    row.appendChild(titleBtn);
+    row.appendChild(delBtn);
+    el.appendChild(row);
+  }
+}
+
+function renderChatMessages(preserveScroll) {
+  const log = document.getElementById('chat-log');
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 90;
+  log.textContent = '';
+
+  if (!chatMessagesCache.length) {
+    const box = document.createElement('div');
+    box.className = 'chat-empty';
+    const h3 = document.createElement('h3');
+    h3.textContent = 'Talk directly with your Agent Mesh';
+    const p = document.createElement('p');
+    p.textContent = 'Auto mode routes Instagram & Content to Meta Muse, Live Research to Grok, Coding & Memory to Claude, and Tasks to Gemini — or pin any specialist above.';
+    const list = document.createElement('div');
+    list.className = 'starter-list';
+    const starters = [
+      { label: 'Instagram profile & Reels (Meta Muse)', agent: 'meta-muse', pillar: 'CONTENT', text: 'Check our Instagram profile and summarize our recent Reels performance.' },
+      { label: '2-Wave: Research trends (Grok) → Reel script (Muse)', agent: 'auto', pillar: 'RESEARCH,CONTENT', text: 'Research trending AI workflow Reels topics and draft a high-retention Instagram Reel script.' },
+      { label: 'Recall shared project memory (Claude)', agent: 'auto', pillar: 'MEMORY', text: 'Recall our canonical facts and recent decisions from global shared memory.' },
+    ];
+    for (const s of starters) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'starter-btn';
+      b.textContent = s.label;
+      b.addEventListener('click', () => {
+        document.getElementById('chat-agent').value = s.agent;
+        document.getElementById('chat-pillar').value = s.pillar;
+        const inp = document.getElementById('chat-input');
+        inp.value = s.text;
+        inp.focus();
+      });
+      list.appendChild(b);
+    }
+    box.appendChild(h3);
+    box.appendChild(p);
+    box.appendChild(list);
+    log.appendChild(box);
+    return;
+  }
+
+  for (const m of chatMessagesCache) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+
+    const meta = document.createElement('div');
+    meta.className = 'msg-meta';
+    const who = document.createElement('strong');
+    who.textContent = m.role === 'user' ? 'You' : (m.target_agent === 'auto' ? 'Agent Mesh' : m.target_agent);
+    meta.appendChild(who);
+    if (m.role === 'assistant') {
+      const statusBadge = document.createElement('span');
+      statusBadge.className = 'badge ' + (m.status === 'COMPLETED' ? 'ok' : (m.status === 'FAILED' || m.status === 'REJECTED' || m.status === 'AWAITING_APPROVAL' ? 'warn' : ''));
+      statusBadge.textContent = m.status;
+      meta.appendChild(statusBadge);
+      const chipsSource = (Array.isArray(m.node_states) && m.node_states.length > 0)
+        ? m.node_states.map(n => n.node_id + '→' + (n.plugin_id || '?') + ' [' + n.state + (n.elapsed_ms ? ' ' + (Math.round(n.elapsed_ms / 100) / 10) + 's' : '') + ']')
+        : (Array.isArray(m.planned_nodes) ? m.planned_nodes : []);
+      for (const chipText of chipsSource) {
+        const chip = document.createElement('span');
+        chip.className = 'badge muted';
+        chip.textContent = chipText;
+        meta.appendChild(chip);
+      }
+    }
+    const ts = document.createElement('span');
+    ts.textContent = m.created_at_ms ? new Date(m.created_at_ms).toLocaleTimeString() : '';
+    meta.appendChild(ts);
+    wrap.appendChild(meta);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-bubble';
+    if (m.role === 'user') {
+      bubble.textContent = m.content;
+    } else {
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'msg-body';
+      if (m.content) {
+        renderSafeMarkdown(bodyEl, m.content);
+      } else if (m.status === 'RUNNING') {
+        const p = document.createElement('p');
+        p.style.color = '#94a3b8';
+        p.textContent = 'Working across assigned specialist agent(s)...';
+        bodyEl.appendChild(p);
+      }
+      bubble.appendChild(bodyEl);
+
+      if (m.status === 'AWAITING_APPROVAL' && m.approval_ticket_id) {
+        const appr = document.createElement('div');
+        appr.className = 'msg-approval';
+        const apP = document.createElement('p');
+        apP.textContent = 'Ed25519 Step-Up Approval Required (' + m.approval_ticket_id + '): ' + (m.approval_reason || 'External mutation gated by DIFC.');
+        const yesBtn = document.createElement('button');
+        yesBtn.type = 'button';
+        yesBtn.className = 'yes';
+        yesBtn.textContent = 'Approve & Resume (Ed25519)';
+        yesBtn.addEventListener('click', async () => {
+          yesBtn.disabled = true;
+          await fetch('/approve/' + encodeURIComponent(m.approval_ticket_id) + '/yes', { method: 'POST' });
+          await loadChatState(activeChatThreadId, true);
+          refresh();
+        });
+        const noBtn = document.createElement('button');
+        noBtn.type = 'button';
+        noBtn.className = 'no';
+        noBtn.textContent = 'Reject';
+        noBtn.addEventListener('click', async () => {
+          noBtn.disabled = true;
+          await fetch('/approve/' + encodeURIComponent(m.approval_ticket_id) + '/no', { method: 'POST' });
+          await loadChatState(activeChatThreadId, true);
+          refresh();
+        });
+        appr.appendChild(apP);
+        appr.appendChild(yesBtn);
+        appr.appendChild(noBtn);
+        bubble.appendChild(appr);
+      }
+
+      if (Array.isArray(m.outputs) && m.outputs.length > 1) {
+        const details = document.createElement('details');
+        details.className = 'msg-upstream';
+        const summary = document.createElement('summary');
+        summary.textContent = 'View all ' + m.outputs.length + ' specialist node outputs';
+        details.appendChild(summary);
+        for (const o of m.outputs) {
+          const sec = document.createElement('div');
+          sec.style.cssText = 'margin-top:8px;padding:8px;background:#090e1a;border:1px solid #1f2937;border-radius:8px';
+          const lbl = document.createElement('div');
+          lbl.style.cssText = 'font-size:11px;color:#38bdf8;font-weight:600;margin-bottom:4px';
+          lbl.textContent = o.node_id + ' (' + o.plugin_id + ' · ' + String(o.pillar || '').replace(/^PILLAR_/, '') + ')';
+          const txt = document.createElement('div');
+          txt.className = 'msg-body';
+          renderSafeMarkdown(txt, o.text || '(empty)');
+          sec.appendChild(lbl);
+          sec.appendChild(txt);
+          details.appendChild(sec);
+        }
+        bubble.appendChild(details);
+      }
+    }
+    wrap.appendChild(bubble);
+    log.appendChild(wrap);
+  }
+
+  if (!preserveScroll || nearBottom) {
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function scheduleChatPoll() {
+  if (chatPollTimer) { clearTimeout(chatPollTimer); chatPollTimer = null; }
+  const hasRunning = chatMessagesCache.some(m => m.status === 'RUNNING');
+  if (hasRunning && activeChatThreadId) {
+    chatPollTimer = setTimeout(() => loadChatState(activeChatThreadId, true), 900);
+  }
+}
+
+async function loadChatState(threadId, preserveScroll) {
+  const qs = threadId ? ('?thread_id=' + encodeURIComponent(threadId)) : '';
+  const r = await fetch('/chat/threads' + qs);
+  if (r.status === 401) { location.reload(); return; }
+  const d = await r.json();
+  if (!d.ok) return;
+  chatThreadsCache = d.threads || [];
+  if (threadId !== 'new') {
+    activeChatThreadId = d.active_thread_id || '';
+  }
+  chatMessagesCache = threadId === 'new' ? [] : (d.messages || []);
+  const wb = document.getElementById('chat-worker-badge');
+  if (wb) {
+    wb.className = 'badge ' + (d.worker_active ? 'ok' : 'warn');
+    wb.textContent = d.worker_active ? 'Worker Active' : 'No Worker Heartbeat (run npm run chat)';
+  }
+  renderChatThreads();
+  renderChatMessages(Boolean(preserveScroll));
+  scheduleChatPoll();
+}
+
+document.getElementById('new-chat-btn').addEventListener('click', () => {
+  activeChatThreadId = 'new';
+  chatMessagesCache = [];
+  renderChatThreads();
+  renderChatMessages(false);
+  document.getElementById('chat-input').focus();
+});
+
+const chatForm = document.getElementById('chat-form');
+const chatInput = document.getElementById('chat-input');
+chatInput.addEventListener('compositionend', (event) => {
+  lastCompositionEndAt = event.timeStamp;
+});
+chatInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    if (event.isComposing || event.keyCode === 229) return;
+    if (lastCompositionEndAt !== null && Math.abs(event.timeStamp - lastCompositionEndAt) < 50) return;
+    chatForm.requestSubmit();
+  }
+});
+
+chatForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const text = chatInput.value.trim();
+  if (!text) return;
+  const sendBtn = document.getElementById('chat-send-btn');
+  sendBtn.disabled = true;
+  const target_agent = document.getElementById('chat-agent').value;
+  const pillarVal = document.getElementById('chat-pillar').value;
+  const pillars = pillarVal === 'AUTO' ? ['AUTO'] : pillarVal.split(',');
+  const namespace = document.getElementById('chat-ns').value.trim() || 'global';
+  try {
+    const r = await fetch('/chat/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        thread_id: activeChatThreadId || 'new',
+        message: text,
+        target_agent,
+        pillars,
+        namespace,
+      }),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      chatInput.value = '';
+      activeChatThreadId = d.thread_id;
+      await loadChatState(activeChatThreadId, false);
+      refresh();
+    } else {
+      alert(d.error || 'Failed to send message');
+    }
+  } finally {
+    sendBtn.disabled = false;
+    chatInput.focus();
+  }
+});
+
+loadChatState('', false);
 loadConnectors().then(() => loadSettings()).then(() => loadPlatformConnectors());
 refresh();
 setInterval(refresh, 2500);
