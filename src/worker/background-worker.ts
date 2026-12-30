@@ -1,4 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process';
+import {
+  executePreHydrationConnectors,
+  prepareAgentMcpConfig,
+  prepareMuseConfigHome,
+} from '../connectors/connector-runtime.ts';
+import type {
+  PreparedMcpConfig,
+  PreparedMuseConfigHome,
+  ResolvedConnector,
+} from '../connectors/connector-runtime.ts';
 
 export interface BackgroundWorkerOptions {
   baseUrl: string;
@@ -43,11 +53,12 @@ function runSubprocess(
   command: string,
   args: string[],
   timeoutMs: number,
+  extraEnv?: Record<string, string>,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: extraEnv ? { ...process.env, ...extraEnv } : { ...process.env },
     });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -89,7 +100,7 @@ function runSubprocess(
   });
 }
 
-function buildOneTurnPrompt(task: any): string {
+function buildOneTurnPrompt(task: any, hasAssignedMcpTools = false): string {
   const sections: string[] = [
     `You are executing a single autonomous specialist node in a multi-agent mesh.`,
     `Node: ${task.node_id || 'unknown'} | Pillar: ${task.pillar || 'PILLAR_RESEARCH'} | Namespace: ${task.namespace || 'global'}`,
@@ -125,9 +136,14 @@ function buildOneTurnPrompt(task: any): string {
     '## Output Format',
     '- Return ONLY the concise, directly usable markdown deliverable for your pillar (no preamble, no meta-commentary).',
     '- NEVER output a plan or "I will search..." preamble alone — execute any needed search/fetch first and return ONLY the final complete markdown deliverable.',
+    ...(hasAssignedMcpTools
+      ? [
+          '- Use your assigned official MCP connector tools directly (e.g., `ig_get_profile`, `ig_list_media`, `ig_get_media_insights`, `ig_list_comments`, `ig_business_discovery`, and when permitted in `read_write` mode `ig_publish_media`, `ig_reply_comment`, `ig_send_dm`) rather than scraping.',
+        ]
+      : []),
     ...(String(task.pillar || '').includes('RESEARCH')
       ? [
-          '- When research tools are available, use WebSearch, WebFetch, or read-only `agent-reach` commands (e.g. `agent-reach instagram profile <user>`, `agent-reach instagram posts <user> --limit 12`, `agent-reach read <url>`) to verify live public data; clearly note any fields gated behind login.',
+          '- When research tools are available, use WebSearch, WebFetch, or assigned official MCP connectors to verify live data; clearly note any fields unavailable via official APIs.',
         ]
       : []),
     '- Keep the response crisp, high-signal, and grounded in the context above.',
@@ -206,7 +222,9 @@ export class BackgroundMeshWorker {
   private controllers = new Map<string, AbortController>();
   private timers = new Map<string, NodeJS.Timeout>();
   private draining = new Map<string, Promise<void>>();
+  private connectorCache = new Map<string, { fetchedAt: number; connectors: ResolvedConnector[] }>();
   private hasGeminiCli: boolean;
+  private hasMuseCli: boolean;
   metrics: WorkerExecutionMetrics[] = [];
 
   constructor(opts: BackgroundWorkerOptions) {
@@ -218,6 +236,7 @@ export class BackgroundMeshWorker {
       heartbeatMs: opts.heartbeatMs ?? 20_000,
     };
     this.hasGeminiCli = hasBinaryOnPath('gemini');
+    this.hasMuseCli = hasBinaryOnPath('muse');
   }
 
   private log(msg: string): void {
@@ -374,8 +393,51 @@ export class BackgroundMeshWorker {
     }
   }
 
-  private async runIsolatedCli(pluginId: string, pillar: string, prompt: string): Promise<CliRunResult> {
+  private async fetchAssignedConnectors(pluginId: string): Promise<ResolvedConnector[]> {
+    const now = Date.now();
+    const cached = this.connectorCache.get(pluginId);
+    if (cached && now - cached.fetchedAt < 10_000) return cached.connectors;
+    const token = this.opts.tokensByPlugin[pluginId];
+    if (!token) return [];
+    try {
+      const res = await fetch(`${this.opts.baseUrl}/ingress/${pluginId}/connectors`, {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) return cached?.connectors ?? [];
+      const json: any = await res.json();
+      const connectors: ResolvedConnector[] = Array.isArray(json?.connectors) ? json.connectors : [];
+      this.connectorCache.set(pluginId, { fetchedAt: now, connectors });
+      return connectors;
+    } catch {
+      return cached?.connectors ?? [];
+    }
+  }
+
+  private async runIsolatedCli(
+    pluginId: string,
+    pillar: string,
+    prompt: string,
+    preparedMcp?: PreparedMcpConfig,
+    preparedMuse?: PreparedMuseConfigHome,
+  ): Promise<CliRunResult> {
     const timeoutMs = this.opts.cliTimeoutMs;
+
+    const museBin = (process.env.PAM_MUSE_BIN || '').trim() || (this.hasMuseCli ? 'muse' : '');
+    if ((pluginId === 'meta-muse' || pluginId === 'muse-spark') && museBin) {
+      const extraEnv = preparedMuse?.xdgConfigHome ? { XDG_CONFIG_HOME: preparedMuse.xdgConfigHome } : undefined;
+      const { stdout, stderr, code } = await runSubprocess(
+        museBin,
+        ['exec', '--disable-approval', prompt],
+        timeoutMs,
+        extraEnv,
+      );
+      if (code !== 0 && !stdout.trim()) {
+        throw new Error(`muse exited ${code}: ${stderr.slice(0, 300)}`);
+      }
+      return { text: stdout.trim(), runner: 'muse' };
+    }
 
     if (pluginId === 'grok-bot') {
       const args = ['--max-turns', '10', '--no-memory', '--no-subagents', '--no-plan'];
@@ -413,25 +475,26 @@ export class BackgroundMeshWorker {
       return { text: stdout.trim(), runner: 'gemini' };
     }
 
-    // Default fast isolated runner: Claude CLI with zero extra MCP servers; grant read-only web/agent-reach tools for research/social nodes
+    // Default fast isolated runner: Claude CLI with zero extra MCP servers; grant read-only web/agent-reach tools + assigned connectors
     const enableResearchTools =
       pillar === 'PILLAR_RESEARCH' ||
       pluginId === 'meta-muse' ||
       pluginId === 'muse-spark' ||
       pluginId === 'gemini-spark';
+    const extraAllowed = preparedMcp?.allowedTools ?? [];
     const args = [
       '-p',
       '--model',
       this.opts.claudeModel,
       '--strict-mcp-config',
-      ...(enableResearchTools
+      ...(preparedMcp?.mcpConfigPath ? ['--mcp-config', preparedMcp.mcpConfigPath] : []),
+      ...(enableResearchTools || extraAllowed.length > 0
         ? [
             '--tools',
-            'WebSearch,WebFetch,Bash',
+            enableResearchTools ? 'WebSearch,WebFetch,Bash' : '',
             '--allowedTools',
-            'WebSearch',
-            'WebFetch',
-            'Bash(agent-reach *)',
+            ...(enableResearchTools ? ['WebSearch', 'WebFetch', 'Bash(agent-reach *)'] : []),
+            ...extraAllowed,
             '--permission-mode',
             'dontAsk',
           ]
@@ -468,10 +531,29 @@ export class BackgroundMeshWorker {
     const nodeId = String(task.node_id || '');
     const graphId = String(task.graph_id || '');
     const pillar = String(task.pillar || 'PILLAR_RESEARCH');
-    const prompt = buildOneTurnPrompt(task);
+
+    const assignedConnectors = await this.fetchAssignedConnectors(pluginId);
+    const preHydratedSlices = await executePreHydrationConnectors(
+      assignedConnectors,
+      String(task.instruction || ''),
+    ).catch(() => []);
+    if (preHydratedSlices.length > 0) {
+      const existingInputs = Array.isArray(task.hydrated_inputs) ? task.hydrated_inputs : [];
+      task = {
+        ...task,
+        hydrated_inputs: [...existingInputs, ...preHydratedSlices],
+      };
+    }
+
+    const preparedMcp = prepareAgentMcpConfig(assignedConnectors, attemptId);
+    const preparedMuse =
+      pluginId === 'meta-muse' || pluginId === 'muse-spark'
+        ? prepareMuseConfigHome(assignedConnectors, attemptId)
+        : undefined;
+    const prompt = buildOneTurnPrompt(task, preparedMcp.allowedTools.length > 0 || Boolean(preparedMuse?.xdgConfigHome));
 
     try {
-      const res = await this.runIsolatedCli(pluginId, pillar, prompt);
+      const res = await this.runIsolatedCli(pluginId, pillar, prompt, preparedMcp, preparedMuse);
       if (!res.text) throw new Error(`${res.runner} returned empty output`);
       if (isTruncatedPreambleOnly(res.text)) {
         throw new Error(`${res.runner} returned truncated preamble without final deliverable`);
@@ -529,6 +611,9 @@ export class BackgroundMeshWorker {
         elapsed_ms: elapsedMs,
         outcome: 'OUTCOME_REFUSED_CAPABILITY',
       });
+    } finally {
+      preparedMcp.cleanup();
+      preparedMuse?.cleanup();
     }
   }
 }

@@ -49,5 +49,6 @@ node --no-warnings ./bin/ltt.ts config set '{"routing":{"protocol":"STRICT_PRIOR
 - **`memory`:** `simhash_hamming_threshold`, `token_overlap_threshold`, `max_scratch_ttl_sec`, `default_scratch_ttl_sec`, `max_canonical_chars`, `max_causal_depth`, `max_query_limit`, `canonical_min_integrity`, `slot_aliases`, `blocked_injection_phrases`.
 - **`security`:** `dlp_enabled`, `custom_dlp_patterns`, `default_allowed_namespaces`, `tool_policies` (`tool_id`, `effect_class`, `min_required_integrity`, `allowed_egress_conf_mask`, `allow_step_up`).
 - **`transport`:** `max_control_frame_bytes`, `max_data_chunk_bytes`, `inline_cas_max_bytes`, `max_synopsis_tokens`, `heartbeat_interval_sec`, `stream_rotate_after_sec`, `default_receive_credits`, `audit_history_limit`.
+- **`connectors`:** Hot-swappable platform connectors (`instagram`, `browser`, `x-twitter`, `reddit`, `youtube`, `github`, plus custom `mcp-stdio`/`mcp-http` servers) with per-agent `assigned_agents`, `read_only`/`read_write` DIFC policies, and AES-256-GCM secret references (`secret:<key>`). See [`docs/PLATFORM-CONNECTORS.md`](./PLATFORM-CONNECTORS.md).
 
 See [`config/settings.example.json`](../config/settings.example.json) and [`config/plugins.example.json`](../config/plugins.example.json) for complete templates.

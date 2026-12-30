@@ -22,6 +22,7 @@ import type { OfficialPluginId, PamPluginDriver, WakeProvider } from '@let-them-
 import { MissionControlDashboard } from '../src/ui/dashboard.ts';
 import { runSixAgentDemo } from '../src/demo/run-demo.ts';
 import { BackgroundMeshWorker } from '../src/worker/background-worker.ts';
+import { maybeRefreshInstagramTokens } from '../src/connectors/connector-runtime.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_BRAND = resolveDefaultBranding();
@@ -174,6 +175,7 @@ if (cmd === 'demo') {
     drivers,
     wakeProvider,
     onConsumerActivity: (pluginId: string, tsMs: number) => core.router.markConsumerActive(pluginId, tsMs),
+    getAgentConnectors: (pluginId: string) => core.getResolvedConnectorsForAgent(pluginId),
   };
   ingress = new CloudIngressServer(ingressOpts);
   const boundIngress = await ingress.start();
@@ -188,6 +190,12 @@ if (cmd === 'demo') {
   });
   const boundUi = await ui.start();
 
+  void maybeRefreshInstagramTokens(core).catch(() => {});
+  const igRefreshTimer = setInterval(() => {
+    void maybeRefreshInstagramTokens(core).catch(() => {});
+  }, 12 * 3600_000);
+  igRefreshTimer.unref?.();
+
   const brand = core.settingsStore.get().branding;
   console.log(`${brand.app_name} — 24/7 Headless Control Plane RUNNING`);
   console.log(`  - Pure-gRPC TCP Spine : ${tcpAddr} (port ${bound.tcpPort})`);
@@ -198,6 +206,7 @@ if (cmd === 'demo') {
   console.log(`  - Public Base URL     : ${publicBaseUrl || '(auto-inferred per request Host/X-Forwarded-Host)'}`);
 
   const shutdown = async () => {
+    clearInterval(igRefreshTimer);
     await ui.stop();
     await ingress?.stop();
     if (supervisor) await supervisor.stopAll();
@@ -550,6 +559,161 @@ if (cmd === 'demo') {
     process.exit(1);
   }
   console.log(`Ticket ${ticketId} ${cmd === 'approve' ? 'APPROVED (Ed25519 signed & resumed)' : 'REJECTED'}.`);
+} else if (cmd === 'connector') {
+  const sub = process.argv[3] || 'list';
+  const uiBase = getArg('--ui', process.env.PAM_UI_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+  const adminToken = getArg('--token', process.env.PAM_ADMIN_TOKEN || process.env.PAM_SHARED_SECRET || 'ltt-dev-secret');
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    authorization: `Bearer ${adminToken}`,
+  };
+
+  if (sub === 'list') {
+    const r = await fetch(`${uiBase}/platform-connectors`, { headers });
+    const d: any = await r.json();
+    if (!r.ok || !d.ok) {
+      console.error(d.error || `HTTP ${r.status}`);
+      process.exit(1);
+    }
+    console.log('\nPlatform Connectors:');
+    for (const c of Object.values<any>(d.connectors || {})) {
+      console.log(
+        `  - ${String(c.connector_id).padEnd(14)} enabled=${String(Boolean(c.enabled)).padEnd(5)} mode=${String(c.mode).padEnd(10)} driver=${String(c.driver).padEnd(16)} agents=[${(c.assigned_agents || []).join(', ')}]`,
+      );
+    }
+    const secrets = d.secrets || [];
+    console.log(`\nConfigured Vault Secrets (${secrets.length}): ${secrets.map((s: any) => s.secret_key).join(', ') || '(none)'}`);
+  } else if (sub === 'bind') {
+    const id = process.argv[4];
+    if (!id || id.startsWith('--')) {
+      console.error(`Usage: ${DEFAULT_BRAND.cli_name} connector bind <id> --agents <a,b|*> [--mode read_only|read_write] [--enable|--disable]`);
+      process.exit(1);
+    }
+    const agentsArg = getArg('--agents', '');
+    const modeArg = getArg('--mode', '');
+    const patch: Record<string, unknown> = { connector_id: id };
+    if (agentsArg) patch.assigned_agents = agentsArg.split(',').map((s) => s.trim()).filter(Boolean);
+    if (modeArg) patch.mode = modeArg;
+    if (hasFlag('--enable')) patch.enabled = true;
+    if (hasFlag('--disable')) patch.enabled = false;
+    const r = await fetch(`${uiBase}/platform-connectors`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ connector_id: id, patch }),
+    });
+    const d: any = await r.json();
+    if (!r.ok || !d.ok) {
+      console.error(d.error || `HTTP ${r.status}`);
+      process.exit(1);
+    }
+    console.log(`Updated connector '${id}' (settings v${d.version}):`, JSON.stringify(d.connector));
+  } else if (sub === 'add-mcp') {
+    const id = process.argv[4];
+    const httpUrl = getArg('--http-url', '');
+    const command = getArg('--command', '');
+    if (!id || (!httpUrl && !command)) {
+      console.error(
+        `Usage: ${DEFAULT_BRAND.cli_name} connector add-mcp <id> --agents <a,b|*> (--http-url <url> | --command <cmd> [--args a,b]) [--secret-ref KEY]`,
+      );
+      process.exit(1);
+    }
+    const agents = getArg('--agents', '*').split(',').map((s) => s.trim()).filter(Boolean);
+    const argsList = getArg('--args', '').split(',').map((s) => s.trim()).filter(Boolean);
+    const secretRef = getArg('--secret-ref', '');
+    const mode = getArg('--mode', 'read_only');
+    const patch: Record<string, unknown> = {
+      connector_id: id,
+      display_name: getArg('--name', id),
+      enabled: !hasFlag('--disable'),
+      driver: httpUrl ? 'mcp-http' : 'mcp-stdio',
+      feature_flag: getArg('--feature-flag', 'WEB_BROWSER_VM'),
+      assigned_agents: agents,
+      grant_pillars: ['PILLAR_RESEARCH'],
+      trigger_keywords: getArg('--keywords', id).split(',').map((s) => s.trim()).filter(Boolean),
+      mode,
+      config: httpUrl ? { url: httpUrl } : { command, args: argsList },
+      ...(secretRef ? { secrets: { bearer_token: secretRef.includes(':') ? secretRef : `secret:${secretRef}` } } : {}),
+      difc: { source_integrity: 'INTEGRITY_UNTRUSTED_EXTERNAL', mutations_require_ed25519: true },
+    };
+    const r = await fetch(`${uiBase}/platform-connectors`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ connector_id: id, patch }),
+    });
+    const d: any = await r.json();
+    if (!r.ok || !d.ok) {
+      console.error(d.error || `HTTP ${r.status}`);
+      process.exit(1);
+    }
+    console.log(`Added custom MCP connector '${id}' (settings v${d.version})`);
+  } else if (sub === 'secret') {
+    const action = process.argv[4] || 'list';
+    if (action === 'set') {
+      const key = process.argv[5];
+      let val = getArg('--value', '');
+      if (!val && !process.stdin.isTTY) {
+        val = fs.readFileSync(0, 'utf8').trim();
+      }
+      if (!key || !val) {
+        console.error(`Usage: ${DEFAULT_BRAND.cli_name} connector secret set <KEY> --value <val> (or pipe via stdin)`);
+        process.exit(1);
+      }
+      const r = await fetch(`${uiBase}/platform-connectors/secrets`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ secret_key: key, value: val }),
+      });
+      const d: any = await r.json();
+      if (!r.ok || !d.ok) {
+        console.error(d.error || `HTTP ${r.status}`);
+        process.exit(1);
+      }
+      console.log(`Encrypted secret '${key}' stored in vault.`);
+    } else if (action === 'delete') {
+      const key = process.argv[5];
+      const r = await fetch(`${uiBase}/platform-connectors/secrets?key=${encodeURIComponent(key || '')}`, {
+        method: 'DELETE',
+        headers,
+      });
+      const d: any = await r.json();
+      console.log(d.ok ? `Deleted secret '${key}'.` : d.error || 'Delete failed');
+    } else {
+      const r = await fetch(`${uiBase}/platform-connectors`, { headers });
+      const d: any = await r.json();
+      for (const s of d.secrets || []) {
+        console.log(`  - ${s.secret_key} (updated ${new Date(s.updated_at_ms).toISOString()} by ${s.updated_by})`);
+      }
+    }
+  } else if (sub === 'test') {
+    const id = process.argv[4];
+    const target = getArg('--target', '');
+    if (!id) {
+      console.error(`Usage: ${DEFAULT_BRAND.cli_name} connector test <id> [--target <handle_or_url>]`);
+      process.exit(1);
+    }
+    const r = await fetch(`${uiBase}/platform-connectors/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ connector_id: id, ...(target ? { target } : {}) }),
+    });
+    const d: any = await r.json();
+    console.log(JSON.stringify(d, null, 2));
+    if (!d.ok) process.exit(1);
+  } else if (sub === 'refresh-token') {
+    const id = process.argv[4] && !process.argv[4].startsWith('--') ? process.argv[4] : undefined;
+    const force = !hasFlag('--no-force');
+    const r = await fetch(`${uiBase}/platform-connectors/refresh-token`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...(id ? { connector_id: id } : {}), force }),
+    });
+    const d: any = await r.json();
+    console.log(JSON.stringify(d, null, 2));
+    if (!r.ok || !d.ok) process.exit(1);
+  } else {
+    console.error(`Unknown connector subcommand '${sub}'. Use: list | bind | add-mcp | secret | test | refresh-token`);
+    process.exit(1);
+  }
 } else if (cmd === 'config') {
   const sub = process.argv[3] || 'get';
   const addr = getArg('--server', '127.0.0.1:50051');
@@ -749,6 +913,7 @@ Commands:
   ${c} config get [--server <addr>]       Fetch live runtime settings JSON & version over gRPC
   ${c} config set '<json>' [--server]     Hot-reload runtime settings (branding, routing protocol, SLAs, policies) over gRPC
   ${c} config reset [--server <addr>]     Reset runtime settings to defaults over gRPC
+  ${c} connector <list|bind|add-mcp|secret|test|refresh-token>  Configure platform connectors (Instagram, Browser, MCP) live
   ${c} routes [--server <addr>]           Inspect live Capability Router rankings over gRPC
   ${c} watch [--server <addr> --graph]    Stream live gRPC audit timeline events
   ${c} worker [--url --agents --token]    Run 24/7 push-woken background worker daemon (1-turn isolated CLIs)

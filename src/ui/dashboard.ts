@@ -9,6 +9,7 @@ import { CapabilityPillar, MemoryTier, PillarMask, loadPamProto, resolveDefaultB
 import type { MeshBrandingSettings } from '@let-them-talk/proto';
 import * as pluginsPkg from '@let-them-talk/plugins';
 import { OFFICIAL_PLUGIN_CATALOG, loadPluginCatalog } from '@let-them-talk/plugins';
+import { maybeRefreshInstagramTokens, testConnectorHealth } from '../connectors/connector-runtime.ts';
 
 export interface MissionControlOptions {
   host?: string;
@@ -712,6 +713,163 @@ export class MissionControlDashboard {
       return;
     }
 
+    if (url === '/platform-connectors' && req.method === 'GET') {
+      const settings = this.core.settingsStore.get();
+      const agents = Object.keys(loadPluginCatalog());
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          connectors: settings.connectors || {},
+          secrets: this.core.connectorVault.listSecrets(),
+          agents,
+        }),
+      );
+      return;
+    }
+
+    if (url === '/platform-connectors' && req.method === 'PUT') {
+      try {
+        const body = await readJsonBody(req);
+        const connectorId = typeof body?.connector_id === 'string' ? body.connector_id.trim() : '';
+        const patch = body?.patch && typeof body.patch === 'object' ? body.patch : body;
+        if (!connectorId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'connector_id is required' }));
+          return;
+        }
+        const existing = (this.core.settingsStore.get().connectors || {})[connectorId] || {};
+        const merged = {
+          ...existing,
+          ...patch,
+          connector_id: connectorId,
+        };
+        const snap = this.core.settingsStore.update(
+          { connectors: { [connectorId]: merged } } as any,
+          typeof body?.actor === 'string' && body.actor.trim() ? body.actor.trim() : 'mission-control-ui',
+          true,
+        );
+        this.onSettingsChanged?.(snap.settings);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            version: snap.revision,
+            connector: snap.settings.connectors?.[connectorId] || null,
+          }),
+        );
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Invalid connector configuration' }));
+      }
+      return;
+    }
+
+    if (url === '/platform-connectors' && req.method === 'DELETE') {
+      try {
+        const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+        const connectorId = (parsed.searchParams.get('id') || '').trim();
+        if (!connectorId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Query parameter ?id=<connector_id> is required' }));
+          return;
+        }
+        const snap = this.core.settingsStore.update(
+          { connectors: { [connectorId]: null } } as any,
+          'mission-control-ui',
+          true,
+        );
+        this.onSettingsChanged?.(snap.settings);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, version: snap.revision, deleted: connectorId }));
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Failed to delete connector' }));
+      }
+      return;
+    }
+
+    if (url === '/platform-connectors/secrets' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const secretKey = typeof body?.secret_key === 'string' ? body.secret_key.trim() : '';
+        const value = typeof body?.value === 'string' ? body.value : '';
+        if (!secretKey || !value) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'secret_key and non-empty value are required' }));
+          return;
+        }
+        const actor = typeof body?.actor === 'string' && body.actor.trim() ? body.actor.trim() : 'mission-control-ui';
+        const meta = this.core.connectorVault.setSecret(secretKey, value, actor);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, secret: meta, secrets: this.core.connectorVault.listSecrets() }));
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Failed to store secret' }));
+      }
+      return;
+    }
+
+    if (url === '/platform-connectors/secrets' && req.method === 'DELETE') {
+      try {
+        const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+        const secretKey = (parsed.searchParams.get('key') || '').trim();
+        if (!secretKey) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Query parameter ?key=<secret_key> is required' }));
+          return;
+        }
+        const deleted = this.core.connectorVault.deleteSecret(secretKey);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, deleted, secrets: this.core.connectorVault.listSecrets() }));
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Failed to delete secret' }));
+      }
+      return;
+    }
+
+    if (url === '/platform-connectors/test' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const connectorId = typeof body?.connector_id === 'string' ? body.connector_id.trim() : '';
+        const target = typeof body?.target === 'string' ? body.target.trim() : undefined;
+        const conn = (this.core.settingsStore.get().connectors || {})[connectorId];
+        if (!conn) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: `Unknown connector: ${connectorId}` }));
+          return;
+        }
+        const resolvedSecrets: Record<string, string> = {};
+        for (const [k, ref] of Object.entries(conn.secrets || {})) {
+          const val = this.core.connectorVault.resolveSecretRef(String(ref || ''));
+          if (val) resolvedSecrets[k] = val;
+        }
+        const result = await testConnectorHealth({ ...conn, resolved_secrets: resolvedSecrets }, { target });
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(result));
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Connector health check failed' }));
+      }
+      return;
+    }
+
+    if (url === '/platform-connectors/refresh-token' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const connectorId = typeof body?.connector_id === 'string' ? body.connector_id.trim() || undefined : undefined;
+        const force = body?.force !== false;
+        const result = await maybeRefreshInstagramTokens(this.core, { connectorId, force });
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(result));
+      } catch (err: any) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Instagram token refresh failed' }));
+      }
+      return;
+    }
+
     if (url === '/dispatch' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
@@ -1257,6 +1415,38 @@ function renderDashboardHtml(brand: MeshBrandingSettings): string {
     </div>
 
     <div class="card wide">
+      <h2>Platform Connectors (Instagram, Browser, Social &amp; Custom MCP) <span id="pconn-count" class="badge muted">Loading...</span></h2>
+      <div id="pconn-list" class="conn-grid" style="margin-bottom:14px"></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:10px">
+        <div class="conn">
+          <div class="conn-head"><strong>Encrypted Secret Vault (AES-256-GCM)</strong><span id="pconn-sec-count" class="badge muted">0 keys</span></div>
+          <div id="pconn-sec-list" style="font-size:11px;color:#94a3b8;margin-bottom:8px"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <input id="psec-key" type="text" placeholder="secret_key (e.g. instagram_graph_token)" style="flex:1;min-width:140px" />
+            <input id="psec-val" type="password" placeholder="Secret value (write-only)" style="flex:1;min-width:140px" />
+            <button class="primary" onclick="saveConnectorSecret()">Store Secret</button>
+          </div>
+          <div id="psec-msg" class="settings-msg" style="margin-top:6px"></div>
+        </div>
+        <div class="conn">
+          <div class="conn-head"><strong>+ Add Custom MCP Connector</strong><span class="badge">mcp-stdio / mcp-http</span></div>
+          <div style="display:grid;gap:6px">
+            <div style="display:flex;gap:6px">
+              <input id="pmcp-id" type="text" placeholder="id (e.g. notion)" style="flex:1" />
+              <select id="pmcp-driver" style="width:130px"><option value="mcp-stdio">mcp-stdio</option><option value="mcp-http">mcp-http</option></select>
+            </div>
+            <input id="pmcp-cmd" type="text" placeholder="Command or URL (e.g. npx -y @modelcontextprotocol/server-notion)" />
+            <input id="pmcp-kw" type="text" placeholder="Trigger keywords (comma-separated, e.g. notion,wiki)" />
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="primary" onclick="addCustomMcpConnector()">Add MCP Connector</button>
+              <span id="pmcp-msg" class="settings-msg"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card wide">
       <h2>Runtime Settings, Branding &amp; Routing Protocol <span id="cfg-ver" class="badge">Loading...</span></h2>
       <div class="settings-grid">
         <div class="field">
@@ -1675,7 +1865,142 @@ async function resetSettings() {
 async function decide(id, ans) { await fetch('/approve/' + id + '/' + ans, { method: 'POST' }); refresh(); }
 async function logout() { await fetch('/logout', { method: 'POST' }); location.reload(); }
 
-loadConnectors().then(() => loadSettings());
+let __pconnAgents = [];
+
+async function loadPlatformConnectors() {
+  const res = await fetch('/platform-connectors');
+  if (!res.ok) return;
+  const data = await res.json();
+  __pconnAgents = data.agents || [];
+  const list = Object.values(data.connectors || {});
+  const enabledCount = list.filter(c => c.enabled).length;
+  document.getElementById('pconn-count').textContent = enabledCount + ' / ' + list.length + ' enabled';
+
+  document.getElementById('pconn-list').innerHTML = list.map(c => {
+    const id = esc(c.connector_id);
+    const assigned = new Set(c.assigned_agents || []);
+    const agentBoxes = __pconnAgents.map(a =>
+      '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;margin-right:6px"><input type="checkbox" class="pc-agent-' + id + '" value="' + esc(a) + '" ' + (assigned.has(a) ? 'checked' : '') + ' />' + esc(a) + '</label>'
+    ).join('');
+    return '<div class="conn">' +
+      '<div class="conn-head"><strong>' + esc(c.display_name || c.connector_id) + '</strong>' +
+      '<span class="badge ' + (c.enabled ? 'ok' : 'muted') + '">' + esc(c.driver) + '</span></div>' +
+      '<div style="display:flex;gap:8px;align-items:center;margin:6px 0">' +
+        '<label style="font-size:12px"><input type="checkbox" id="pc-en-' + id + '" ' + (c.enabled ? 'checked' : '') + ' /> Enabled</label>' +
+        '<select id="pc-mode-' + id + '" style="width:120px;padding:4px 6px;font-size:11px">' +
+          '<option value="read_only"' + (c.mode === 'read_only' ? ' selected' : '') + '>read_only</option>' +
+          '<option value="read_write"' + (c.mode === 'read_write' ? ' selected' : '') + '>read_write</option>' +
+        '</select>' +
+      '</div>' +
+      '<div style="margin:6px 0;line-height:1.7">' + agentBoxes + '</div>' +
+      '<div class="conn-actions">' +
+        '<button class="primary" onclick="savePlatformConnector(\'' + id + '\')">Save</button>' +
+        '<button class="sec" onclick="testPlatformConnector(\'' + id + '\')">Test Health</button>' +
+      '</div>' +
+      '<div id="pc-msg-' + id + '" class="settings-msg" style="margin-top:6px"></div>' +
+    '</div>';
+  }).join('');
+
+  const secrets = data.secrets || [];
+  document.getElementById('pconn-sec-count').textContent = secrets.length + ' keys';
+  document.getElementById('pconn-sec-list').innerHTML = secrets.length
+    ? secrets.map(s => '<span class="badge muted">' + esc(s.secret_key) + '</span>').join(' ')
+    : 'No encrypted secrets stored yet. Reference stored keys as <code>secret:&lt;key&gt;</code>.';
+}
+
+async function savePlatformConnector(id) {
+  const msg = document.getElementById('pc-msg-' + id);
+  msg.textContent = 'Saving...';
+  const enabled = document.getElementById('pc-en-' + id).checked;
+  const mode = document.getElementById('pc-mode-' + id).value;
+  const assigned_agents = [...document.querySelectorAll('.pc-agent-' + id)]
+    .filter(el => el.checked)
+    .map(el => el.value);
+  const r = await fetch('/platform-connectors', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ connector_id: id, patch: { enabled, mode, assigned_agents } }),
+  });
+  const d = await r.json();
+  msg.textContent = (r.ok && d.ok) ? ('Saved v' + d.version) : ('Error: ' + (d.error || 'failed'));
+  if (r.ok && d.ok) { await loadPlatformConnectors(); await refresh(); }
+}
+
+async function testPlatformConnector(id) {
+  const msg = document.getElementById('pc-msg-' + id);
+  msg.textContent = 'Testing...';
+  const r = await fetch('/platform-connectors/test', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ connector_id: id }),
+  });
+  const d = await r.json();
+  msg.textContent = (d.ok ? 'OK: ' : 'ERR: ') + (d.detail || d.error || JSON.stringify(d));
+}
+
+async function saveConnectorSecret() {
+  const key = document.getElementById('psec-key').value.trim();
+  const val = document.getElementById('psec-val').value;
+  const msg = document.getElementById('psec-msg');
+  if (!key || !val) { msg.textContent = 'Key and value required'; return; }
+  msg.textContent = 'Encrypting...';
+  const r = await fetch('/platform-connectors/secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ secret_key: key, value: val }),
+  });
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    document.getElementById('psec-val').value = '';
+    msg.textContent = 'Encrypted secret:' + key + ' (write-only)';
+    await loadPlatformConnectors();
+  } else {
+    msg.textContent = 'Error: ' + (d.error || 'failed');
+  }
+}
+
+async function addCustomMcpConnector() {
+  const id = document.getElementById('pmcp-id').value.trim();
+  const driver = document.getElementById('pmcp-driver').value;
+  const cmdRaw = document.getElementById('pmcp-cmd').value.trim();
+  const kwRaw = document.getElementById('pmcp-kw').value.trim();
+  const msg = document.getElementById('pmcp-msg');
+  if (!id || !cmdRaw) { msg.textContent = 'ID and command/URL required'; return; }
+  const parts = cmdRaw.split(/\s+/).filter(Boolean);
+  const config = driver === 'mcp-http'
+    ? { url: cmdRaw }
+    : { command: parts[0], args: parts.slice(1) };
+  const trigger_keywords = kwRaw ? kwRaw.split(',').map(s => s.trim()).filter(Boolean) : [id];
+  const r = await fetch('/platform-connectors', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      connector_id: id,
+      patch: {
+        display_name: id,
+        driver,
+        enabled: true,
+        mode: 'read_only',
+        assigned_agents: [],
+        grant_pillars: ['RESEARCH'],
+        trigger_keywords,
+        config,
+      },
+    }),
+  });
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    document.getElementById('pmcp-id').value = '';
+    document.getElementById('pmcp-cmd').value = '';
+    document.getElementById('pmcp-kw').value = '';
+    msg.textContent = 'Added ' + id;
+    await loadPlatformConnectors();
+  } else {
+    msg.textContent = 'Error: ' + (d.error || 'failed');
+  }
+}
+
+loadConnectors().then(() => loadSettings()).then(() => loadPlatformConnectors());
 refresh();
 setInterval(refresh, 2500);
 setInterval(loadConnectors, 10000);
